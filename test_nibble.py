@@ -1,0 +1,392 @@
+"""python3 -m unittest"""
+import json
+import os
+import subprocess
+import tempfile
+import time
+import unittest
+
+TMP = tempfile.mkdtemp()
+os.environ.update(NIBBLE_HOME=TMP + "/n", CLAUDE_CONFIG_DIR=TMP + "/claude", CODEX_HOME=TMP + "/codex")
+import nibble as N  # noqa: E402
+
+CWD = os.path.realpath(TMP) + "/proj"
+os.makedirs(CWD)
+NOW = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def tool(i, name, **a):
+    return {"type": "assistant", "timestamp": NOW, "message": {"id": "m%s" % i, "model": "claude-x", "stop_reason": "tool_use", "usage": {
+        "input_tokens": 10, "cache_creation_input_tokens": 90, "cache_read_input_tokens": 500, "output_tokens": 20},
+        "content": [{"type": "tool_use", "id": "t%s" % i, "name": name, "input": a}]}}
+
+
+def result(i, text, bad=False):
+    return {"type": "user", "timestamp": NOW, "message": {"content": [{"type": "tool_result", "tool_use_id": "t%s" % i, "content": text, "is_error": bad}]}}
+
+
+def say(text):
+    return {"type": "assistant", "timestamp": NOW, "message": {"id": text, "stop_reason": "end_turn", "content": [{"type": "text", "text": text}]}}
+
+
+def user(text, **k):
+    return dict({"type": "user", "timestamp": NOW, "message": {"content": text}}, **k)
+
+
+def claude_session(lines, sid="s1"):
+    d = os.path.join(TMP, "claude", "projects", N.re.sub(r"[^A-Za-z0-9]", "-", CWD))
+    os.makedirs(d, exist_ok=True)
+    path = os.path.join(d, sid + ".jsonl")
+    with open(path, "w") as f:
+        f.write("".join(json.dumps(x) + "\n" for x in lines))
+    return path
+
+
+def codex_patch(path):
+    return {"timestamp": NOW, "type": "response_item", "payload": {"type": "function_call", "call_id": "c", "name": "exec_command", "arguments": json.dumps(
+        {"cmd": "apply_patch <<'EOF'\n*** Begin Patch\n*** Update File: %s\n@@\n-a\n+b\n*** End Patch\nEOF" % path})}}
+
+
+class Bar(unittest.TestCase):
+    def test_usage_is_counted_once_per_message(self):
+        st = N.fresh()
+        for _ in range(3):
+            N.feed_claude(st, tool(1, "Bash", command="ls"))
+        self.assertEqual((st["inp"], st["cr"], st["out"]), (100, 500, 20))
+
+    def test_two_clis_on_one_file(self):
+        path = claude_session([tool(1, "Edit", file_path=CWD + "/src/ball.ts")], "clash")
+        now = time.time()
+        a = N.view_claude({"session_id": "a", "transcript_path": path, "cwd": CWD}, now)
+        N.share(a, now)
+        self.assertEqual(a["clash"], [])
+        st = N.fresh()
+        st["last"] = now
+        N.feed_codex(st, codex_patch("src/ball.ts"))
+        b = N.new_view("codex")
+        b.update(sid="b", files=N.recent_files([st], CWD, now))
+        others, _ = N.share(b, now)
+        self.assertEqual([(c, f) for _, c, f in b["clash"]], [("claude", "ball.ts")])
+        for cols in (76, 100, 160):
+            lines = N.draw(b, others, None, cols, now, lang="en")
+            self.assertLessEqual(len(lines), 3)
+            self.assertIn("ball.ts", "".join(s[0] for line in lines for s in line))
+            self.assertTrue(all(N.width(line) <= cols for line in lines))
+        self.assertEqual(N.pose(b), "clash")
+        self.assertEqual(N.recent_files([st], CWD, now + 1000), {})  # old edits do not count
+
+    def test_every_frame_fits(self):
+        for i in range(42):
+            for cols in (40, 74, 90, 140, 200):
+                v, o, h = N.demo_view(i, 1e9)
+                lines = N.draw(v, o, h, cols, 1e9 + i, dict(branch="main", dirty=2), "tr")
+                self.assertTrue(all(N.width(line) <= cols for line in lines))
+                if v["cli"] == "codex":
+                    self.assertLessEqual(N.nodes(N.tree(lines)), 250)
+
+
+def event(**item):
+    return {"timestamp": NOW, "type": "event_msg", "payload": {"type": "item_completed", "item": item}}
+
+
+def script(code, i="c1"):
+    return {"timestamp": NOW, "type": "response_item", "payload": {"type": "custom_tool_call", "name": "exec", "call_id": i, "input": code}}
+
+
+def agy(kind="PLANNER_RESPONSE", calls=(), **k):
+    return dict({"type": kind, "status": "DONE", "created_at": NOW, "tool_calls": [
+        {"name": n, "args": {x: json.dumps(y) for x, y in a.items()}} for n, a in calls]}, **k)
+
+
+class Robust(unittest.TestCase):
+    def hook(self, data, **env):
+        r = subprocess.run([N.sys.executable, N.__file__], input=data.encode(), stdout=subprocess.PIPE, env=dict(os.environ, **env))
+        self.assertEqual(r.returncode, 0)
+        return r.stdout.decode()
+
+    def test_bar_never_goes_blank(self):
+        for data in ("", "[]", "not json", "{}", '{"cwd": 5, "model": [1]}', '{"context_window": {"used_percentage": 1e400}}',
+                     '{"agent_state": 3, "subagents": 7, "quota": {"a": 1}}'):
+            out = self.hook(data)
+            self.assertTrue(out.strip())
+            self.assertNotIn("nibble:", out)
+
+    def test_read_only_home(self):
+        self.assertTrue(self.hook("{}", NIBBLE_HOME="/dev/null/x").strip())
+
+    def test_state_from_an_older_version(self):
+        path = claude_session([tool(1, "Edit", file_path=CWD + "/a.ts")], "old")
+        N.save(os.path.join(N.CACHE, "s-claude-old.json"), {"main": {"off": 0, "seen": {}, "inp": 0}, "subs": {}})
+        v = N.view_claude({"session_id": "old", "transcript_path": path, "cwd": CWD}, time.time())
+        self.assertEqual(len(v["files"]), 1)
+
+    def test_terminal_codes_are_stripped(self):
+        out = self.hook(json.dumps({"model": {"display_name": "\x1b]0;pwned\x07\x1b[2JOpus"}, "cwd": "/tmp/\u202eevil"}))
+        self.assertNotRegex(out, "pwned|\x1b\\[2J|\u202e|\x07")
+
+
+class Install(unittest.TestCase):
+    def run_in(self, home, *args):
+        env = {k: v for k, v in os.environ.items() if k not in ("NIBBLE_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME")}
+        env.update(HOME=home, PATH="/usr/bin:/bin")
+        subprocess.run([N.sys.executable, N.__file__] + list(args), env=env, check=True, stdout=subprocess.DEVNULL)
+
+    def test_round_trip(self):
+        home = os.path.join(TMP, "home with space")
+        os.makedirs(home + "/.claude")
+        os.makedirs(home + "/dotfiles")
+        before = {"model": "opus", "statusLine": {"type": "command", "command": "mine"}}
+        N.save(home + "/dotfiles/s.json", before)
+        os.chmod(home + "/dotfiles/s.json", 0o600)
+        os.symlink(home + "/dotfiles/s.json", home + "/.claude/settings.json")
+        self.run_in(home, "install")
+        self.run_in(home, "install")
+        after = N.load(home + "/.claude/settings.json")
+        self.assertEqual((after["model"], after["statusLine"]["refreshInterval"]), ("opus", 1))
+        r = subprocess.run(["sh", "-c", after["statusLine"]["command"]], input=b"{}", stdout=subprocess.PIPE, check=True)
+        self.assertIn("Claude", r.stdout.decode())
+        self.assertTrue(os.path.islink(home + "/.claude/settings.json"))
+        self.assertEqual(os.stat(home + "/dotfiles/s.json").st_mode & 0o777, 0o600)
+        self.run_in(home, "uninstall")
+        self.assertEqual(N.load(home + "/.claude/settings.json"), before)
+        self.assertFalse(os.path.exists(home + "/.nibble"))
+
+    def test_second_claude_account(self):
+        home = os.path.join(TMP, "two")
+        os.makedirs(home + "/.claude")
+        proj = os.path.realpath(home) + "/proj"
+        base = {k: v for k, v in os.environ.items() if k not in ("NIBBLE_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME")}
+        os.makedirs(home + "/bin")
+        os.makedirs(proj)
+        with open(home + "/bin/claude", "w") as f:
+            f.write("#!/bin/sh\n")
+        base.update(HOME=home, PATH="/usr/bin:/bin")
+
+        def run(*args, **env):
+            r = subprocess.run([N.sys.executable, N.__file__] + list(args), cwd=proj, env=dict(base, **env), input=b'{"cwd": "/tmp"}',
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            return r.returncode, r.stdout.decode()
+
+        self.assertNotEqual(run("account", "work", "~/.claude-work")[0], 0)  # not installed yet
+        run("install")
+        N.save(home + "/.claude-work/settings.json", {"keep": 1})
+        self.assertEqual(run("account", "work", "~/.claude-work")[0], 0)
+        self.assertNotEqual(run("account", "claude", "~/x")[0], 0)
+        self.assertNotEqual(run("account", "other", "~/.claude-work")[0], 0)
+        self.assertIn("nibble", N.load(home + "/.claude-work/settings.json")["statusLine"]["command"])
+        for folder, text in ((".claude", "from the first"), (".claude-work", "from work")):
+            d = os.path.join(home, folder, "projects", N.re.sub(r"[^A-Za-z0-9]", "-", proj))
+            os.makedirs(d)
+            with open(d + "/s.jsonl", "w") as f:
+                f.write(json.dumps(user(text)) + "\n")
+        self.assertIn("from the first", run("pass", "work", "--print")[1])
+        self.assertIn("from work", run("pass", "claude", "--print")[1])
+        self.assertIn("from work", run("pass", "claude", "--print", CLAUDE_CONFIG_DIR=home + "/.claude-work")[1])
+        self.assertIn("@work", run(CLAUDE_CONFIG_DIR=home + "/.claude-work", COLUMNS="140")[1])
+        self.assertNotIn("@", run(COLUMNS="140")[1])
+        run("install")
+        run("uninstall")
+        self.assertEqual(N.load(home + "/.claude-work/settings.json"), {"keep": 1})
+
+    def test_settings_with_comments_are_left_alone(self):
+        home = os.path.join(TMP, "h2")
+        os.makedirs(home + "/.claude")
+        with open(home + "/.claude/settings.json", "w") as f:
+            f.write("{ // mine\n}")
+        self.run_in(home, "install")
+        with open(home + "/.claude/settings.json") as f:
+            self.assertEqual(f.read(), "{ // mine\n}")
+
+    def test_codex_config(self):
+        path = os.path.join(N.CODEX_DIR, "config.toml")
+        os.makedirs(N.CODEX_DIR, exist_ok=True)
+        real, N.codex_cli = N.codex_cli, lambda *a: None
+        try:
+            for before in ("", 'model = "x"\n', '[tui]\nstatus_line_provider = "default"\n[tui.keymap]\n', 'tui.notifications = true\n[a]\nb = 1\n',
+                           "[tui] # hi\nstatus_line = [\n]\n"):
+                with open(path, "w") as f:
+                    f.write(before)
+                self.assertTrue(N.codex_toml(True))
+                with open(path) as f:
+                    text = f.read()
+                self.assertEqual(text.count('{ server = "nibble"'), 1)
+                try:
+                    import tomllib
+                    self.assertEqual(tomllib.loads(text)["tui"]["status_line_provider"]["server"], "nibble")
+                except ImportError:
+                    pass
+                N.codex_toml(False)
+                with open(path) as f:
+                    self.assertEqual(f.read().strip(), before.strip())
+        finally:
+            N.codex_cli = real
+
+
+class RealLogShapes(unittest.TestCase):
+    """Shapes seen in real Codex 0.177-0.179 (code mode) and agy transcripts."""
+
+    def test_codex_code_mode(self):
+        for code, label, pose in (("await eval(load(''))(`sed -n '1,9p' a.js; ls`)", "Bash sed -n '1,9p' a.js; ls", "read"),
+                                  ('const r = await tools.exec_command({cmd:"rg foo src",yield_time_ms:1})', "Bash rg foo src", "search"),
+                                  ("text(await tools.exec_command({cmd:`npm test`}))", "Bash npm test", "run"),
+                                  ("text(await tools.apply_patch(`*** Begin Patch\n*** Update File: src/ball.ts\n@@`))", "Patch ball.ts", "type"),
+                                  ("await tools.web__run({q:1})", "Web search", "search")):
+            st = N.fresh()
+            N.feed_codex(st, script(code))
+            self.assertEqual(st["did"], label)
+            v = N.new_view("codex")
+            v.update(state="working", act=label)
+            self.assertEqual(N.pose(v), pose)
+        st = N.fresh()
+        st["last"] = 5
+        N.feed_codex(st, event(type="FileChange", status="completed", changes={"/p/a.ts": {"type": "update"}}))
+        N.feed_codex(st, event(type="CommandExecution", exit_code=1, command=["zsh", "-lc", "npm test"]))
+        self.assertEqual((list(st["files"]), st["err"]), (["/p/a.ts"], 5))
+
+    def test_codex_subagents(self):
+        import sqlite3
+        os.makedirs(N.CODEX_DIR, exist_ok=True)
+        for extra in ("", ", agent_path TEXT"):
+            db = os.path.join(N.CODEX_DIR, "state_%d.sqlite" % (5 + bool(extra)))
+            con = sqlite3.connect(db)
+            con.execute("CREATE TABLE threads (id TEXT, rollout_path TEXT, agent_nickname TEXT, agent_role TEXT, model TEXT%s)" % extra)
+            con.execute("CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT, status TEXT)")
+            for i in (1, 2):
+                log = os.path.join(TMP, "child%d.jsonl" % i)
+                done = [{"type": "event_msg", "payload": {"type": "task_complete"}}] if i == 2 else []
+                with open(log, "w") as f:
+                    f.write("".join(json.dumps(x) + "\n" for x in [{"type": "event_msg", "payload": {"type": "task_started"}}, script("eval(x)(`rg a`)")] + done))
+                con.execute("INSERT INTO threads VALUES (?,?,?,NULL,'gpt'%s)" % (",?" if extra else ""), ("k%d" % i, log, "Rawls") + (("/root/review",) if extra else ()))
+                con.execute("INSERT INTO thread_spawn_edges VALUES ('p',?,'open')", ("k%d" % i,))
+            con.commit()
+            con.close()
+            os.utime(db, (time.time() + bool(extra),) * 2)
+            v = N.Codex().view({"thread": {"id": "p"}}, time.time())
+            self.assertEqual([(a["name"], a["tool"]) for a in v["agents"]], [("review" if extra else "Rawls", "Bash rg a")])
+            self.assertEqual(v["done"], 1)
+
+    def test_codex_story(self):
+        s = N.Story()
+        s.codex({"type": "response_item", "payload": {"type": "message", "role": "user", "content": [
+            {"type": "input_text", "text": "<environment_context>x"}, {"type": "input_text", "text": "fix the net"}]}})
+        s.codex(event(type="CommandExecution", id="1", exit_code=1, command=["zsh", "-lc", "npm test"], aggregated_output="FAIL net"))
+        s.codex(event(type="CommandExecution", id="2", exit_code=1, command=["zsh", "-lc", "rg nothing"], aggregated_output=""))
+        self.assertEqual((s.asks, s.failed), (["fix the net"], {"npm test": "FAIL net"}))
+
+    def test_agy_before_autumn_2026(self):
+        st = N.fresh()
+        N.feed_agy(st, agy(calls=[("replace_file_content", {"TargetFile": "/p/a.ts"}), ("view_file", {"AbsolutePath": "/s/skills/diet/SKILL.md"})]))
+        self.assertEqual((st["did"], st["skill"], list(st["files"])), ("Read SKILL.md", "diet", ["/p/a.ts"]))
+        N.feed_agy(st, agy("CODE_ACTION", content="ok"))
+        N.feed_agy(st, agy("SYSTEM_MESSAGE", content="exit code: 1"))
+        self.assertEqual((len(st["pend"]), st["err"]), (1, 0))
+
+    def test_agy(self):
+        lines = [agy("USER_INPUT", content="<USER_REQUEST>\nadd crowd\n</USER_REQUEST>\n<ADDITIONAL_METADATA>x"),
+                 agy(calls=[("update_steps", {"steps": [{"title": "draw", "status": "in_progress"}]})], input_tokens=10, cache_read_tokens=90, output_tokens=5),
+                 agy("GENERIC", content="OK"), agy(calls=[("edit_file", {"Path": CWD + "/crowd.js"})]), agy("GENERIC", content="OK"),
+                 agy(calls=[("run_command", {"CommandLine": "node check.mjs"})]),
+                 agy("GENERIC", content="Created At: 1\nCommand exited with code 1.\n\nCommand output:\nboom")]
+        path = os.path.join(TMP, "brain", "conv1", ".system_generated", "logs", "transcript.jsonl")
+        os.makedirs(os.path.dirname(path))
+        with open(path, "w") as f:
+            f.write("".join(json.dumps(x) + "\n" for x in lines))
+        now = time.time()
+        v = N.view_agy({"product": "antigravity", "conversation_id": "conv1", "transcript_path": path, "cwd": CWD, "agent_state": "working"}, now)
+        self.assertEqual((v["inp"], v["out"], v["hit"], v["oops"]), (10, 5, 0.9, True))
+        self.assertEqual([os.path.basename(f) for f in v["files"]], ["crowd.js"])
+        r = subprocess.run([N.sys.executable, N.__file__, "pass", "claude", "--from", "agy", "--print"], cwd=CWD, stdout=subprocess.PIPE, check=True)
+        for want in ("> add crowd", "[~] draw", "- crowd.js", "`node check.mjs`", "boom"):
+            self.assertIn(want, r.stdout.decode())
+
+
+class CodexFooter(unittest.TestCase):
+    def test_words_are_one_clamped_block(self):
+        for cols in (40, 140):
+            v, o, h = N.demo_view(19, 1e9)
+            t = N.tree(N.draw(v, o, h, cols, 1e9, None, "en"))
+            self.assertLessEqual(N.nodes(t), 250)
+            for row in t["children"]:
+                self.assertEqual(row["children"][-1]["props"], {"maxLines": 1})
+
+    def test_width_comes_from_the_narrowest_codex_window(self):
+        import pty
+        import fcntl
+        import struct
+        import termios
+        fds = [pty.openpty() for _ in range(2)]
+        for (_, tty), cols in zip(fds, (132, 77)):
+            fcntl.ioctl(tty, termios.TIOCSWINSZ, struct.pack("HHHH", 40, cols, 0, 0))
+        term = N.Terminal()
+        term.find = lambda: [os.ttyname(tty) for _, tty in fds] + ["/dev/gone"]
+        self.assertEqual(term.cols(), 77)
+        for pair in fds:
+            for fd in pair:
+                os.close(fd)
+        term = N.Terminal()
+        term.find = lambda: []
+        self.assertEqual(term.cols(), 100)
+
+    def test_install_on_a_terminal_without_utf8(self):
+        env = {k: v for k, v in os.environ.items() if k not in ("NIBBLE_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME")}
+        env.update(HOME=os.path.join(TMP, "latin"), PATH="/usr/bin:/bin", PYTHONIOENCODING="ascii")
+        subprocess.run([N.sys.executable, N.__file__, "install", "--lang", "tr"], env=env, check=True, stdout=subprocess.DEVNULL)
+
+
+class Pass(unittest.TestCase):
+    def story(self, lines):
+        s = N.Story()
+        for x in lines:
+            s.claude(x)
+        return s
+
+    def test_extract(self):
+        s = self.story([user("add dunk animation"), user("noise", isMeta=True), user("<command-name>/model</command-name>"),
+                        tool(1, "Write", file_path=CWD + "/dunk.ts"), result(1, "ok"),
+                        tool(2, "Bash", command="npm test"), result(2, "FAIL dunk.test.ts", True),
+                        tool(3, "TaskCreate", subject="write tests"), result(3, "ok"), tool(4, "TaskUpdate", taskId="1", status="in_progress"),
+                        user("now fix the test"), say("Looking at the test.")])
+        t = N.handover(s, "claude", CWD)
+        for want in ("> add dunk animation", "> now fix the test", "- dunk.ts", "`npm test`", "FAIL dunk.test.ts", "[~] write tests", "> Looking at the test."):
+            self.assertIn(want, t)
+        self.assertNotIn("noise", t)
+        self.assertNotIn("/model", t)
+
+    def test_old_failure_is_dropped(self):
+        s = self.story([tool(1, "Bash", command="npm test"), result(1, "boom", True), user("fix it"), user("ok, next thing")])
+        self.assertEqual(s.failed, {})
+
+    def test_fixed_failure_is_dropped(self):
+        s = self.story([tool(1, "Bash", command="npm test"), result(1, "boom", True), tool(2, "Bash", command="npm test"), result(2, "pass")])
+        self.assertNotIn("boom", N.handover(s, "claude", CWD))
+
+    def test_secrets_are_hidden(self):
+        for bad in ("sk-ant-REDACTED", "ghp_abcdefghijklmnop1234", "API_KEY=supersecretvalue", '"password": "hunter2hunter2"',
+                    "Authorization: Bearer abcdefghijklmnopqrst"):
+            t = N.redact("x " + bad + " y")
+            self.assertIn("[hidden]", t, bad)
+            self.assertNotRegex(t, "ant-api03|abcdefgh|supersecret|hunter2", bad)
+        self.assertEqual(N.redact("used 84k tokens in ball.ts"), "used 84k tokens in ball.ts")
+
+    def test_size_stays_small(self):
+        s = self.story([user("x" * 50000) for _ in range(30)] + [say("y" * 50000)])
+        self.assertLess(len(N.handover(s, "claude", CWD)), 14000)
+
+    def test_command(self):
+        claude_session([user("merhaba çöz şunu"), say("tamam")], "cmd")
+        env = dict(os.environ, NIBBLE_LANG="tr")
+        r = subprocess.run([N.sys.executable, N.__file__, "pass", "codex", "--print"], cwd=CWD, env=env, stdout=subprocess.PIPE, check=True)
+        self.assertIn("merhaba çöz şunu", r.stdout.decode())
+        # handing over keeps the old session from raising clashes about the same files
+        edit = claude_session([user("go"), tool(1, "Edit", file_path=CWD + "/h.ts")], "9f1c-ab-handed")
+        subprocess.run([N.sys.executable, N.__file__, "pass", "codex"], cwd=CWD, env=env, stdout=subprocess.DEVNULL, check=True)
+        v = N.view_claude({"session_id": "9f1c-ab-handed", "transcript_path": edit, "cwd": CWD}, time.time())
+        self.assertTrue(v["files"])
+        N.share(v, time.time() + 1)
+        self.assertEqual(v["files"], {})
+        r = subprocess.run([N.sys.executable, N.__file__, "pass", "claude", "--from", "codex"], cwd=CWD, env=env, stderr=subprocess.PIPE)
+        self.assertNotEqual(r.returncode, 0)  # nothing from Codex to hand to Claude
+
+
+if __name__ == "__main__":
+    unittest.main()

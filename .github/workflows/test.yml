@@ -1,0 +1,38 @@
+name: test
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ["3.9", "3.13"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python3 -m unittest -v
+      - name: Install with the real Codex, then remove
+        run: |
+          npm install -g @openai/codex
+          mkdir -p ~/.claude ~/.codex
+          python3 nibble.py install --lang en | tee out.txt
+          grep "✓ Claude Code" out.txt
+          grep "✓ Codex" out.txt
+          echo '{"cwd": "/tmp"}' | python3 ~/.nibble/bar.py
+          python3 ~/.nibble/nibble.py uninstall
+          test ! -e ~/.nibble
+      - name: Handover reaches the macOS clipboard with its letters intact
+        if: runner.os == 'macOS'
+        run: |
+          python3 - <<'PY'
+          import subprocess
+          import nibble
+          text = "çığ öşü İ 日本 ✓"
+          assert nibble.to_clipboard(text)
+          assert subprocess.run(["pbpaste"], stdout=subprocess.PIPE, env={"LC_CTYPE": "UTF-8", "PATH": "/usr/bin"}).stdout.decode() == text
+          PY
