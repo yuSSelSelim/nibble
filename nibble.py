@@ -20,7 +20,7 @@ import re
 import sys
 import time
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 HOME = os.path.expanduser("~")
 ROOT = os.environ.get("NIBBLE_HOME") or os.path.join(HOME, ".nibble")
 CACHE = os.path.join(ROOT, "cache")
@@ -38,6 +38,9 @@ TEXT = {
                empty="context doluyor: /compact", others="diğerleri:", runs_out="~{} biter", hop="{0} boşta (%{1}): nibble pass {0}", clash="çakışma:",
                week="7gün", five="5sa", cold="cache soğudu", more="+{} tane daha", units=("g", "sa", "dk", "sn")),
 }
+
+WINDOWS = os.name == "nt"
+QUIET = {"creationflags": 0x08000000} if WINDOWS else {}  # no console window popping up for a background git
 
 # ---------------------------------------------------------------- small helpers
 
@@ -61,7 +64,14 @@ def save(path, data, indent=None):
                 f.write("\n")
         if os.path.exists(path):
             os.chmod(tmp, os.stat(path).st_mode & 0o777)
-        os.replace(tmp, path)
+        for wait in (0.02, 0.05, 0.1, 0) if WINDOWS else (0,):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if not wait:
+                    raise
+                time.sleep(wait)
     except BaseException:
         if os.path.exists(tmp):
             os.remove(tmp)
@@ -206,7 +216,7 @@ def script_label(code):
 
 PATCHED = re.compile(r"\*\*\* (?:Update|Add|Delete) File: ([^\n\\\"]+)")
 FAILED = re.compile(r"exited with code [1-9]|exit_code\\?\"?: ?[1-9]|Script (?:failed|error)")
-SKILL_PATH = re.compile(r"/([\w.@-]+)/SKILL\.md")
+SKILL_PATH = re.compile(r"[/\\]([\w.@-]+)[/\\]+SKILL\.md")
 SKILL_BASE = re.compile(r"Base directory for this skill:\s*\S*?([^/\\\s]+)[/\\]?(?:\s|$)")
 
 
@@ -448,7 +458,7 @@ def git_info(cwd):
         import subprocess
         try:
             r = subprocess.run(["git", "-C", d, "status", "--porcelain"], stdout=subprocess.PIPE,
-                               stderr=subprocess.DEVNULL, timeout=0.6,
+                               stderr=subprocess.DEVNULL, timeout=2 if WINDOWS else 0.6, **QUIET,
                                env=dict(os.environ, GIT_OPTIONAL_LOCKS="0"))
             c = {"n": len(r.stdout.splitlines())}
         except (OSError, subprocess.SubprocessError):
@@ -626,24 +636,72 @@ def view_agy(d, now):
     return v
 
 
-def owner_pid(name):
-    """agy only calls us on changes, so its liveness has to come from its process."""
+def processes():
+    """{pid: (parent pid, program name)}"""
+    table = {}
+    if WINDOWS:
+        import ctypes
+        from ctypes import wintypes
+
+        class Entry(ctypes.Structure):
+            _fields_ = [("size", wintypes.DWORD), ("usage", wintypes.DWORD), ("pid", wintypes.DWORD), ("heap", ctypes.c_size_t),
+                        ("module", wintypes.DWORD), ("threads", wintypes.DWORD), ("parent", wintypes.DWORD), ("priority", wintypes.LONG),
+                        ("flags", wintypes.DWORD), ("exe", wintypes.WCHAR * 260)]
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        for f in (k.Process32FirstW, k.Process32NextW):
+            f.argtypes = [wintypes.HANDLE, ctypes.POINTER(Entry)]
+        k.CloseHandle.argtypes = [wintypes.HANDLE]
+        snap = k.CreateToolhelp32Snapshot(2, 0)
+        e = Entry(size=ctypes.sizeof(Entry))
+        more = k.Process32FirstW(snap, ctypes.byref(e))
+        while more:
+            table[e.pid] = (e.parent, re.sub(r"\.exe$", "", e.exe, flags=re.I))
+            more = k.Process32NextW(snap, ctypes.byref(e))
+        k.CloseHandle(snap)
+        return table
     import subprocess
     try:
         out = subprocess.run(["ps", "-axo", "pid=,ppid=,comm="], stdout=subprocess.PIPE,
                              stderr=subprocess.DEVNULL, timeout=1).stdout.decode("utf-8", "replace")
     except (OSError, subprocess.SubprocessError):
-        return 0
-    table = {}
+        return table
     for line in out.splitlines():
         p = line.split(None, 2)
         if len(p) == 3:
             table[int(p[0])] = (int(p[1]), os.path.basename(p[2]))
-    pid = os.getppid()
+    return table
+
+
+def alive(pid):
+    if WINDOWS:  # os.kill(pid, 0) would send Ctrl+C there
+        import ctypes
+        from ctypes import wintypes
+        k = ctypes.WinDLL("kernel32")
+        k.OpenProcess.restype = wintypes.HANDLE
+        k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        k.CloseHandle.argtypes = [wintypes.HANDLE]
+        h = k.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+        if not h:
+            return False
+        running = k.WaitForSingleObject(h, 0) == 0x102
+        k.CloseHandle(h)
+        return running
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def owner_pid(name):
+    """agy only calls us on changes, so its liveness has to come from its process."""
+    table, pid = processes(), os.getppid()
     for _ in range(6):
         if pid not in table:
             break
-        if name in table[pid][1]:
+        if name in table[pid][1].lower():
             return pid
         pid = table[pid][0]
     return 0
@@ -674,7 +732,7 @@ class Codex:
             for name in ("t.agent_path", "NULL"):  # older databases have no agent_path
                 con = None
                 try:
-                    con = sqlite3.connect("file:%s?mode=ro" % re.sub(r"([?#%])", lambda m: "%%%02x" % ord(m.group(1)), db), uri=True, timeout=0.2)
+                    con = sqlite3.connect(__import__("pathlib").Path(os.path.abspath(db)).as_uri() + "?mode=ro", uri=True, timeout=0.2)
                     rows = con.execute(
                         "SELECT t.id, t.rollout_path, t.agent_nickname, t.agent_role, t.model, " + name + " FROM thread_spawn_edges e "
                         "JOIN threads t ON t.id = e.child_thread_id WHERE e.parent_thread_id = ?", (tid,)).fetchall()
@@ -781,26 +839,23 @@ def share(v, now):
         o = load(f, {}) or {}
         age = now - num(o.get("t"))
         if o.get("cli") == "agy":
-            alive = age < 15
+            here = age < 15
             if num(o.get("pid")) and age < 43200:
-                try:
-                    os.kill(int(o["pid"]), 0)
-                    alive = True
-                except OSError:
-                    alive = False
+                here = alive(int(o["pid"]))
         else:
-            alive = age < 15
-        if alive:
+            here = age < 15
+        if here:
             others.append(o)
         elif age > 86400:
             try:
                 os.remove(f)
             except OSError:
                 pass
+    mine_too = {os.path.normcase(path): t for path, t in v["files"].items()}
     for o in others:
         for path, t in obj(o.get("files")).items():
-            if path in v["files"]:
-                v["clash"].append((max(num(t), v["files"][path]), o["cli"], os.path.basename(path)))
+            if os.path.normcase(path) in mine_too:
+                v["clash"].append((max(num(t), mine_too[os.path.normcase(path)]), o["cli"], os.path.basename(path)))
     v["clash"].sort(reverse=True)
     hop = None
     if first and first[0]["pct"] >= 80:
@@ -1281,7 +1336,7 @@ def color_mode():
     forced = e.get("NIBBLE_COLOR") or str(_cfg.get("color") or "")
     if forced in ("256", "truecolor"):
         return forced
-    if e.get("COLORTERM") in ("truecolor", "24bit") or e.get("TERM_PROGRAM") in ("iTerm.app", "WezTerm", "ghostty", "vscode", "WarpTerminal") \
+    if WINDOWS or e.get("COLORTERM") in ("truecolor", "24bit") or e.get("TERM_PROGRAM") in ("iTerm.app", "WezTerm", "ghostty", "vscode", "WarpTerminal") \
             or re.search("kitty|direct|ghostty", e.get("TERM", "")):
         return "truecolor"
     return "256"
@@ -1395,6 +1450,8 @@ class Terminal:
         self.paths, self.t = [], 0
 
     def find(self):
+        if WINDOWS:
+            return [pid for pid, (_, name) in processes().items() if name.lower() == "codex"]
         import subprocess
         try:
             out = subprocess.run(["ps", "-axo", "tty=,comm="], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=1).stdout
@@ -1408,6 +1465,9 @@ class Terminal:
             self.paths, self.t = self.find(), time.time()
         sizes = []
         for path in self.paths:
+            if WINDOWS:
+                sizes.append(self.console(path))
+                continue
             try:
                 fd = os.open(path, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
                 try:
@@ -1417,6 +1477,35 @@ class Terminal:
             except OSError:
                 pass
         return min([n for n in sizes if n > 0] or [100])
+
+
+    @staticmethod
+    def console(pid):
+        """Width of the console another process runs in, or 0. Our own pipes are not affected."""
+        import ctypes
+        from ctypes import wintypes
+
+        class Info(ctypes.Structure):
+            _fields_ = [("size", wintypes._COORD), ("cursor", wintypes._COORD), ("attributes", wintypes.WORD),
+                        ("window", wintypes.SMALL_RECT), ("largest", wintypes._COORD)]
+        k = ctypes.WinDLL("kernel32")
+        k.CreateFileW.restype = wintypes.HANDLE
+        k.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+        k.GetConsoleScreenBufferInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(Info)]
+        k.CloseHandle.argtypes = [wintypes.HANDLE]
+        k.SetConsoleCtrlHandler(None, True)  # a Ctrl+C meant for Codex must not end us while attached
+        k.FreeConsole()
+        if not k.AttachConsole(pid):
+            return 0
+        try:
+            h = k.CreateFileW("CONOUT$", 0xC0000000, 3, None, 3, 0, None)
+            info = Info()
+            ok = h not in (None, ctypes.c_void_p(-1).value) and k.GetConsoleScreenBufferInfo(h, ctypes.byref(info))
+            if h not in (None, ctypes.c_void_p(-1).value):
+                k.CloseHandle(h)
+            return info.window.Right - info.window.Left + 1 if ok else 0
+        finally:
+            k.FreeConsole()
 
 
 def run_codex():
@@ -1667,7 +1756,7 @@ def newest_session(cli, cwd, claude_dir=None):
 def git_out(cwd, *args):
     import subprocess
     try:
-        r = subprocess.run(["git", "-C", cwd] + list(args), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5)
+        r = subprocess.run(["git", "-C", cwd] + list(args), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5, **QUIET)
         return r.stdout.decode("utf-8", "replace").rstrip() if r.returncode == 0 else ""
     except (OSError, subprocess.SubprocessError):
         return ""
@@ -1709,11 +1798,13 @@ def handover(story, source, cwd):
 def to_clipboard(text):
     import shutil
     import subprocess
-    for cmd in (["pbcopy"], ["wl-copy"], ["xclip", "-selection", "clipboard"], ["clip.exe"]):
+    paste = "[Console]::InputEncoding = New-Object Text.UTF8Encoding $false; Set-Clipboard -Value ([Console]::In.ReadToEnd())"
+    powershell = ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", paste]  # Windows and WSL
+    for cmd in ([powershell] if WINDOWS else [["pbcopy"], ["wl-copy"], ["xclip", "-selection", "clipboard"], powershell]):
         if shutil.which(cmd[0]):
             try:
                 env = dict(os.environ, LC_CTYPE="UTF-8") if cmd[0] == "pbcopy" else None
-                if subprocess.run(cmd, input=text.encode("utf-8"), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3, env=env).returncode == 0:
+                if subprocess.run(cmd, input=text.encode("utf-8"), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15 if cmd is powershell else 3, env=env, **QUIET).returncode == 0:
                     return True
             except (OSError, subprocess.SubprocessError):
                 pass
@@ -1768,6 +1859,11 @@ def run_pass(args):
         env.pop("CLAUDE_CONFIG_DIR", None)
         if target in dirs and os.path.realpath(dirs[target]) != os.path.realpath(os.path.join(HOME, ".claude")):
             env["CLAUDE_CONFIG_DIR"] = dirs[target]
+        if WINDOWS:
+            # npm installs .cmd files there, and cmd.exe would mangle or even run parts of a long text.
+            # So pass one plain line that points to the file.
+            import subprocess
+            sys.exit(subprocess.call([shutil.which(program), "Read %s and continue the work it describes." % name.replace("\\", "/")], env=env))
         os.execvpe(program, [program, text], env)
     copied = to_clipboard(text)
     if tr:
@@ -1843,9 +1939,57 @@ def quoted(p):
     return shlex.quote(p)
 
 
+def short_path(p):
+    """The same path with Windows' space-free spelling for the folders that have a space, if it exists."""
+    if " " not in p or not WINDOWS:
+        return p
+    import ctypes
+    drive, rest = os.path.splitdrive(os.path.abspath(p))
+    out = drive + os.sep
+    for part in rest.strip("\\/").split(os.sep):
+        full = os.path.join(out, part)
+        if " " in part:
+            buf = ctypes.create_unicode_buffer(1024)
+            if ctypes.windll.kernel32.GetShortPathNameW(full, buf, 1024) and buf.value:
+                full = os.path.join(out, os.path.basename(buf.value))
+        out = full
+    return out
+
+
+def is_our_line(status):
+    text = json.dumps(status or "")
+    return "nibble" in text.lower() or ("-S -E" in text and "bar.py" in text)
+
+
+def bar_command(slashes="/"):
+    """The status line command. On Windows it has to survive Git Bash, PowerShell and cmd alike:
+    no quotes when we can avoid them, and forward slashes for Claude Code, backslashes for cmd."""
+    py, bar = python_path(), os.path.join(ROOT, "bar.py")
+    if not WINDOWS:
+        return "%s -S -E %s" % (quoted(py), quoted(bar))
+    parts = [short_path(x).replace("\\", slashes) for x in (py, bar)]
+    return "%s -S -E %s" % tuple('"%s"' % x if re.search(r"[^\w./\\:~-]", x) else x for x in parts)
+
+
+def short_command():
+    """Files that make up the `nibble` command."""
+    base = os.path.join(HOME, ".local", "bin", "nibble")
+    files = {base: "#!/bin/sh\n# nibble-status-bar\nexec %s %s \"$@\"\n" % tuple(quoted(x.replace("\\", "/")) for x in (python_path(), os.path.join(ROOT, "bar.py")))}
+    if WINDOWS:
+        files[base + ".cmd"] = "@rem nibble-status-bar\r\n@\"%s\" \"%s\" %%*\r\n" % (short_path(python_path()), short_path(os.path.join(ROOT, "bar.py")))
+    return files
+
+
+def ours(path):
+    with open(path, encoding="utf-8", errors="replace") as f:
+        return "nibble-status-bar" in f.read()
+
+
 def python_path():
     import shutil
     if sys.prefix != sys.base_prefix:  # do not tie the bar to a virtualenv
+        if WINDOWS:
+            return getattr(sys, "_base_executable", None) or sys.executable
         return shutil.which("python3", path="/opt/homebrew/bin:/usr/local/bin:/usr/bin") or sys.executable
     return sys.executable or "python3"
 
@@ -1858,7 +2002,7 @@ def set_json_status(path, block, key):
         data = {}
     old = data.get("statusLine")
     saved = load(os.path.join(ROOT, "previous.json"), {}) or {}
-    if "nibble" not in json.dumps(old or ""):
+    if not is_our_line(old):
         saved[key] = old
         save(os.path.join(ROOT, "previous.json"), saved, 2)
         backup(path)
@@ -1921,12 +2065,13 @@ def run_account(args):
     cfg = dict(_cfg, accounts=dict(obj(_cfg.get("accounts")), **{name: folder}))
     save(os.path.join(ROOT, "config.json"), cfg, 2)
     print("✓ %s  %s" % (name, folder))
-    print(("  giriş yapmadıysan bir kez:  CLAUDE_CONFIG_DIR=%s claude" if tr else "  if you have not signed in there yet:  CLAUDE_CONFIG_DIR=%s claude") % quoted(folder))
+    start = "$env:CLAUDE_CONFIG_DIR='%s'; claude" % folder.replace("'", "''") if WINDOWS else "CLAUDE_CONFIG_DIR=%s claude" % quoted(folder)
+    print(("  giriş yapmadıysan bir kez:  " if tr else "  if you have not signed in there yet:  ") + start)
     print(("  devir:  nibble pass %s --run" if tr else "  hand over:  nibble pass %s --run") % name)
 
 
 def claude_block():
-    return dict(type="command", command="%s -S -E %s" % (quoted(python_path()), quoted(os.path.join(ROOT, "bar.py"))), padding=0, refreshInterval=1)
+    return dict(type="command", command=bar_command(), padding=0, refreshInterval=1)
 
 
 def codex_cli(*args):
@@ -1935,7 +2080,7 @@ def codex_cli(*args):
     exe = shutil.which("codex")
     if not exe:
         return None
-    return subprocess.run([exe] + list(args), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+    return subprocess.run([exe] + list(args), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, **QUIET)
 
 
 def drop_old_name():
@@ -1965,14 +2110,15 @@ def run_install(args):
         f.write("import os\nimport nibble\ntry:\n    nibble.main()\nexcept (BrokenPipeError, KeyboardInterrupt):\n    os._exit(0)\n")
     import subprocess
     subprocess.run([py, "-m", "py_compile", me], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    cmd = "%s -S -E %s" % (quoted(py), quoted(bar))
-    short = os.path.join(HOME, ".local", "bin", "nibble")
-    taken = os.path.exists(short) and "nibble-status-bar" not in open(short, encoding="utf-8", errors="replace").read()
+    files = short_command()
+    short = list(files)[-1]
+    taken = any(os.path.exists(f) and not ours(f) for f in files)
     if not taken:
         os.makedirs(os.path.dirname(short), exist_ok=True)
-        with open(short, "w", encoding="utf-8") as f:
-            f.write("#!/bin/sh\n# nibble-status-bar\nexec %s %s \"$@\"\n" % (quoted(py), quoted(bar)))
-        os.chmod(short, 0o755)
+        for path, text in files.items():
+            with open(path, "w", encoding="utf-8", newline="") as f:
+                f.write(text)
+            os.chmod(path, 0o755)
     say = lambda name, ok, note: print("  %s %-12s %s" % ("✓" if ok else "–", name, note))
     restart = "yeniden başlat, hazır" if tr else "restart it and you're set"
     missing = "bulunamadı, atlandı" if tr else "not found, skipped"
@@ -1984,7 +2130,7 @@ def run_install(args):
     else:
         say("Claude Code", False, missing)
     if os.path.isdir(AGY_DIR) or shutil.which("agy"):
-        ok = set_json_status(os.path.join(AGY_DIR, "settings.json"), dict(type="command", command=cmd, enabled=True), "agy")
+        ok = set_json_status(os.path.join(AGY_DIR, "settings.json"), dict(type="command", command=bar_command("\\"), enabled=True), "agy")
         say("Antigravity", ok, restart if ok else broken)
     else:
         say("Antigravity", False, missing)
@@ -2006,11 +2152,16 @@ def run_install(args):
             else:
                 say("Codex", False, "son adım sende: Codex'te /statusline → status line provider → nibble" if tr else
                     "one step left: in Codex, /statusline -> status line provider -> nibble")
-    on_path = not taken and shutil.which("nibble") and os.path.realpath(shutil.which("nibble")) == os.path.realpath(short)
-    call = "nibble" if on_path else "python3 " + me if taken else short
+    found = shutil.which("nibble")
+    on_path = not taken and found and os.path.normcase(os.path.realpath(found)) in [os.path.normcase(os.path.realpath(f)) for f in files]
+    call = "nibble" if on_path else ("python " if WINDOWS else "python3 ") + me if taken else short
     print("\n  %s %s pass codex" % ("devir:    " if tr else "hand over:", call))
     print("  %s %s uninstall\n" % ("geri almak:" if tr else "undo:     ", call))
-    if not on_path and not taken:
+    if not on_path and not taken and WINDOWS:
+        print("  %s\n    [Environment]::SetEnvironmentVariable('Path', [Environment]::GetEnvironmentVariable('Path', 'User') + ';%s', 'User')\n" % (
+            "kısa komut için PowerShell'de bir kez çalıştır, sonra yeni pencere aç:" if tr else "for the short command run this once in PowerShell, then open a new window:",
+            os.path.dirname(short).replace("'", "''")))
+    elif not on_path and not taken:
         print("  %s\n    export PATH=\"$HOME/.local/bin:$PATH\"\n" % ("kısa komut için ~/.zshrc sonuna ekle:" if tr else "for the short command add to your shell profile:"))
 
 
@@ -2018,7 +2169,7 @@ def run_uninstall():
     saved = load(os.path.join(ROOT, "previous.json"), {}) or {}
     for key, path in [(n, os.path.join(d, "settings.json")) for n, d in accounts().items()] + [("agy", os.path.join(AGY_DIR, "settings.json"))]:
         data = load(path)
-        if data and "nibble" in json.dumps(data.get("statusLine") or ""):
+        if data and is_our_line(data.get("statusLine")):
             backup(path)
             if saved.get(key):
                 data["statusLine"] = saved[key]
@@ -2031,9 +2182,9 @@ def run_uninstall():
         codex_cli("mcp", "remove", "nibble")
         print("  ✓ Codex")
     import shutil
-    short = os.path.join(HOME, ".local", "bin", "nibble")
-    if os.path.exists(short) and "nibble-status-bar" in open(short, encoding="utf-8", errors="replace").read():
-        os.remove(short)
+    for path in short_command():
+        if os.path.exists(path) and ours(path):
+            os.remove(path)
     for name in ("cache", "pass", "__pycache__"):
         shutil.rmtree(os.path.join(ROOT, name), ignore_errors=True)
     for name in ("nibble.py", "bar.py", "config.json", "previous.json", "error.log"):
@@ -2061,6 +2212,10 @@ def main():
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="replace")  # terminals that are not UTF-8 get "?" instead of a crash
+            if WINDOWS and not stream.isatty():
+                stream.reconfigure(encoding="utf-8")
+    if WINDOWS and sys.stdout.isatty():
+        os.system("")  # turns on colour codes in older consoles
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     if cmd == "codex":
         run_codex()

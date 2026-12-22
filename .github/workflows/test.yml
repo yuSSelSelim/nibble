@@ -2,37 +2,48 @@ name: test
 on: [push, pull_request]
 permissions:
   contents: read
+defaults:
+  run:
+    shell: bash
 jobs:
   test:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-latest]
+        os: [ubuntu-24.04, macos-latest, windows-latest]
         python: ["3.9", "3.13"]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python }}
-      - run: python3 -m unittest -v
+      - run: python -m unittest -v
       - name: Install with the real Codex, then remove
         run: |
           npm install -g @openai/codex
           mkdir -p ~/.claude ~/.codex
-          python3 nibble.py install --lang en | tee out.txt
+          python nibble.py install --lang en | tee out.txt
           grep "✓ Claude Code" out.txt
           grep "✓ Codex" out.txt
-          echo '{"cwd": "/tmp"}' | python3 ~/.nibble/bar.py
-          python3 ~/.nibble/nibble.py uninstall
+          echo '{"cwd": "/tmp"}' | python ~/.nibble/bar.py
+          python ~/.nibble/nibble.py uninstall
           test ! -e ~/.nibble
-      - name: Handover reaches the macOS clipboard with its letters intact
-        if: runner.os == 'macOS'
+      - name: Handover reaches the clipboard with its letters intact
+        if: runner.os != 'Linux'
         run: |
-          python3 - <<'PY'
+          python - <<'PY'
+          import os
           import subprocess
           import nibble
-          text = "çığ öşü İ 日本 ✓"
+          text = "\u00e7\u0131\u011f \u00f6\u015f\u00fc \u0130 \u65e5\u672c \u2713\nline two"
           assert nibble.to_clipboard(text)
-          assert subprocess.run(["pbpaste"], stdout=subprocess.PIPE, env={"LC_CTYPE": "UTF-8", "PATH": "/usr/bin"}).stdout.decode() == text
+          if os.name == "nt":
+              cmd = ["powershell", "-NoProfile", "-Command", "[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-Clipboard -Raw"]
+              env = None
+          else:
+              cmd, env = ["pbpaste"], {"LC_CTYPE": "UTF-8", "PATH": "/usr/bin"}
+          back = subprocess.run(cmd, stdout=subprocess.PIPE, env=env).stdout.decode("utf-8").replace("\r\n", "\n").strip()
+          assert back == text, ascii(back)
           PY

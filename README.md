@@ -10,13 +10,15 @@ One Python file. No dependencies, no network access, no tokens spent.
 
 ## Install
 
-Needs macOS or Linux and Python 3.9+. Codex needs version 0.179 or newer.
+Needs macOS, Linux or Windows, and Python 3.9+. Codex needs version 0.179 or newer.
 
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/yuSSelSelim/nibble/main/nibble.py
 python3 nibble.py demo      # watch it first, changes nothing
 python3 nibble.py install   # wires up every CLI it finds
 ```
+
+On Windows use `python` in place of `python3`, and `curl.exe` in place of `curl`.
 
 Restart your CLIs. The installer tells you if `~/.local/bin` is missing from your PATH, which the short `nibble` command needs. `nibble uninstall` restores the status line you had before.
 
@@ -75,6 +77,7 @@ It reads, searches, types, runs, asks for your approval, celebrates, and falls a
 - Codex shows at most three rows, so Nibble peeks over the edge.
 - `nibble pass` can hand over an `agy` session only if the bar was running in it.
 - Below 76 columns only the numbers are shown.
+- On Windows, `nibble pass codex --run` gives Codex the path of the handover file, not its text, so Codex may ask to read it.
 - Turkish: `nibble install --lang tr`
 
 Everything stays in `~/.nibble`. If the bar shows an error, attach `~/.nibble/error.log` to an issue.

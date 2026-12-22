@@ -12,25 +12,35 @@ import nibble as N  # noqa: E402
 
 CWD = os.path.realpath(TMP) + "/proj"
 os.makedirs(CWD)
-NOW = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+WINDOWS = os.name == "nt"
+BARE_PATH = os.path.join(os.environ.get("SYSTEMROOT", ""), "System32") if WINDOWS else "/usr/bin:/bin"
+def iso():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+
+def clean_env(home, **extra):
+    """An environment that looks like a fresh user with no other CLIs on the PATH."""
+    env = {k: v for k, v in os.environ.items() if k not in ("NIBBLE_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME")}
+    return dict(env, HOME=home, USERPROFILE=home, PATH=BARE_PATH, **extra)
 
 
 def tool(i, name, **a):
-    return {"type": "assistant", "timestamp": NOW, "message": {"id": "m%s" % i, "model": "claude-x", "stop_reason": "tool_use", "usage": {
+    return {"type": "assistant", "timestamp": iso(), "message": {"id": "m%s" % i, "model": "claude-x", "stop_reason": "tool_use", "usage": {
         "input_tokens": 10, "cache_creation_input_tokens": 90, "cache_read_input_tokens": 500, "output_tokens": 20},
         "content": [{"type": "tool_use", "id": "t%s" % i, "name": name, "input": a}]}}
 
 
 def result(i, text, bad=False):
-    return {"type": "user", "timestamp": NOW, "message": {"content": [{"type": "tool_result", "tool_use_id": "t%s" % i, "content": text, "is_error": bad}]}}
+    return {"type": "user", "timestamp": iso(), "message": {"content": [{"type": "tool_result", "tool_use_id": "t%s" % i, "content": text, "is_error": bad}]}}
 
 
 def say(text):
-    return {"type": "assistant", "timestamp": NOW, "message": {"id": text, "stop_reason": "end_turn", "content": [{"type": "text", "text": text}]}}
+    return {"type": "assistant", "timestamp": iso(), "message": {"id": text, "stop_reason": "end_turn", "content": [{"type": "text", "text": text}]}}
 
 
 def user(text, **k):
-    return dict({"type": "user", "timestamp": NOW, "message": {"content": text}}, **k)
+    return dict({"type": "user", "timestamp": iso(), "message": {"content": text}}, **k)
 
 
 def claude_session(lines, sid="s1"):
@@ -43,7 +53,7 @@ def claude_session(lines, sid="s1"):
 
 
 def codex_patch(path):
-    return {"timestamp": NOW, "type": "response_item", "payload": {"type": "function_call", "call_id": "c", "name": "exec_command", "arguments": json.dumps(
+    return {"timestamp": iso(), "type": "response_item", "payload": {"type": "function_call", "call_id": "c", "name": "exec_command", "arguments": json.dumps(
         {"cmd": "apply_patch <<'EOF'\n*** Begin Patch\n*** Update File: %s\n@@\n-a\n+b\n*** End Patch\nEOF" % path})}}
 
 
@@ -86,15 +96,15 @@ class Bar(unittest.TestCase):
 
 
 def event(**item):
-    return {"timestamp": NOW, "type": "event_msg", "payload": {"type": "item_completed", "item": item}}
+    return {"timestamp": iso(), "type": "event_msg", "payload": {"type": "item_completed", "item": item}}
 
 
 def script(code, i="c1"):
-    return {"timestamp": NOW, "type": "response_item", "payload": {"type": "custom_tool_call", "name": "exec", "call_id": i, "input": code}}
+    return {"timestamp": iso(), "type": "response_item", "payload": {"type": "custom_tool_call", "name": "exec", "call_id": i, "input": code}}
 
 
 def agy(kind="PLANNER_RESPONSE", calls=(), **k):
-    return dict({"type": kind, "status": "DONE", "created_at": NOW, "tool_calls": [
+    return dict({"type": kind, "status": "DONE", "created_at": iso(), "tool_calls": [
         {"name": n, "args": {x: json.dumps(y) for x, y in a.items()}} for n, a in calls]}, **k)
 
 
@@ -112,7 +122,7 @@ class Robust(unittest.TestCase):
             self.assertNotIn("nibble:", out)
 
     def test_read_only_home(self):
-        self.assertTrue(self.hook("{}", NIBBLE_HOME="/dev/null/x").strip())
+        self.assertTrue(self.hook("{}", NIBBLE_HOME=os.path.join(N.__file__, "x")).strip())
 
     def test_state_from_an_older_version(self):
         path = claude_session([tool(1, "Edit", file_path=CWD + "/a.ts")], "old")
@@ -125,11 +135,45 @@ class Robust(unittest.TestCase):
         self.assertNotRegex(out, "pwned|\x1b\\[2J|\u202e|\x07")
 
 
+def shells():
+    """Everything Claude Code may run a status line with on this system."""
+    if "WINEPREFIX" in os.environ:  # its PowerShell is an empty stand-in
+        return []
+    if not WINDOWS:
+        return [["sh", "-c"]]
+    import shutil
+    git = shutil.which("git")
+    bash = os.path.join(os.path.dirname(os.path.dirname(git)), "bin", "bash.exe") if git else ""
+    return [[shutil.which("powershell"), "-NoProfile", "-Command"]] * bool(shutil.which("powershell")) + [[bash, "-c"]] * os.path.exists(bash)
+
+
+SHELLS = shells()
+
+
+class Processes(unittest.TestCase):
+    def test_alive(self):
+        p = subprocess.Popen([N.sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+        self.assertTrue(N.alive(p.pid))
+        self.assertTrue(N.alive(p.pid))  # looking must not harm it
+        self.assertIsNone(p.poll())
+        p.communicate(b"\n")
+        self.assertFalse(N.alive(p.pid))
+
+    def test_table(self):
+        self.assertEqual(N.processes()[os.getpid()][0], os.getppid())
+
+    def test_agy_command_runs_in_its_shell(self):
+        home = os.path.join(TMP, "agy home")
+        os.makedirs(home + "/.gemini/antigravity-cli")
+        subprocess.run([N.sys.executable, N.__file__, "install"], env=clean_env(home), check=True, stdout=subprocess.DEVNULL)
+        command = N.load(home + "/.gemini/antigravity-cli/settings.json")["statusLine"]["command"]
+        r = subprocess.run(command, shell=True, input=b'{"product": "antigravity"}', stdout=subprocess.PIPE, check=True)
+        self.assertIn("Antigravity", r.stdout.decode())
+
+
 class Install(unittest.TestCase):
     def run_in(self, home, *args):
-        env = {k: v for k, v in os.environ.items() if k not in ("NIBBLE_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME")}
-        env.update(HOME=home, PATH="/usr/bin:/bin")
-        subprocess.run([N.sys.executable, N.__file__] + list(args), env=env, check=True, stdout=subprocess.DEVNULL)
+        subprocess.run([N.sys.executable, N.__file__] + list(args), env=clean_env(home), check=True, stdout=subprocess.DEVNULL)
 
     def test_round_trip(self):
         home = os.path.join(TMP, "home with space")
@@ -138,15 +182,23 @@ class Install(unittest.TestCase):
         before = {"model": "opus", "statusLine": {"type": "command", "command": "mine"}}
         N.save(home + "/dotfiles/s.json", before)
         os.chmod(home + "/dotfiles/s.json", 0o600)
-        os.symlink(home + "/dotfiles/s.json", home + "/.claude/settings.json")
+        if WINDOWS:  # links need extra rights there
+            os.replace(home + "/dotfiles/s.json", home + "/.claude/settings.json")
+        else:
+            os.symlink(home + "/dotfiles/s.json", home + "/.claude/settings.json")
         self.run_in(home, "install")
         self.run_in(home, "install")
         after = N.load(home + "/.claude/settings.json")
         self.assertEqual((after["model"], after["statusLine"]["refreshInterval"]), ("opus", 1))
-        r = subprocess.run(["sh", "-c", after["statusLine"]["command"]], input=b"{}", stdout=subprocess.PIPE, check=True)
-        self.assertIn("Claude", r.stdout.decode())
-        self.assertTrue(os.path.islink(home + "/.claude/settings.json"))
-        self.assertEqual(os.stat(home + "/dotfiles/s.json").st_mode & 0o777, 0o600)
+        for shell in SHELLS:
+            r = subprocess.run(shell + [after["statusLine"]["command"]], input=b"{}", stdout=subprocess.PIPE, check=True)
+            self.assertIn("Claude", r.stdout.decode(), shell)
+        short = os.path.join(home, ".local", "bin", "nibble") + (".cmd" if WINDOWS else "")
+        r = subprocess.run([short, "doctor"], env=clean_env(home), stdout=subprocess.PIPE, check=True)
+        self.assertIn(N.VERSION, r.stdout.decode())
+        if not WINDOWS:
+            self.assertTrue(os.path.islink(home + "/.claude/settings.json"))
+            self.assertEqual(os.stat(home + "/dotfiles/s.json").st_mode & 0o777, 0o600)
         self.run_in(home, "uninstall")
         self.assertEqual(N.load(home + "/.claude/settings.json"), before)
         self.assertFalse(os.path.exists(home + "/.nibble"))
@@ -155,12 +207,8 @@ class Install(unittest.TestCase):
         home = os.path.join(TMP, "two")
         os.makedirs(home + "/.claude")
         proj = os.path.realpath(home) + "/proj"
-        base = {k: v for k, v in os.environ.items() if k not in ("NIBBLE_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME")}
-        os.makedirs(home + "/bin")
+        base = clean_env(home)
         os.makedirs(proj)
-        with open(home + "/bin/claude", "w") as f:
-            f.write("#!/bin/sh\n")
-        base.update(HOME=home, PATH="/usr/bin:/bin")
 
         def run(*args, **env):
             r = subprocess.run([N.sys.executable, N.__file__] + list(args), cwd=proj, env=dict(base, **env), input=b'{"cwd": "/tmp"}',
@@ -187,6 +235,45 @@ class Install(unittest.TestCase):
         run("install")
         run("uninstall")
         self.assertEqual(N.load(home + "/.claude-work/settings.json"), {"keep": 1})
+
+    def test_awkward_user_name_and_custom_folder(self):
+        for i, extra in enumerate(({}, {"NIBBLE_HOME": os.path.join(TMP, "my tools")})):
+            home = os.path.join(TMP, "Selim \u00c7\u0131\u011f %d" % i)
+            os.makedirs(home + "/.claude")
+            N.save(home + "/.claude/settings.json", {"a": 1})
+            env = clean_env(home, **extra)
+            for args in (["install"], ["install"], ["uninstall"]):
+                if args == ["uninstall"]:
+                    command = N.load(home + "/.claude/settings.json")["statusLine"]["command"]
+                    for shell in SHELLS:
+                        r = subprocess.run(shell + [command], env=env, input=b"{}", stdout=subprocess.PIPE, check=True)
+                        self.assertIn("Claude", r.stdout.decode(), shell)
+                subprocess.run([N.sys.executable, N.__file__] + args, env=env, check=True, stdout=subprocess.DEVNULL)
+            self.assertEqual(N.load(home + "/.claude/settings.json"), {"a": 1})
+
+    def test_windows_gets_one_plain_line(self):
+        """cmd.exe would cut a long prompt at its first line and could run parts of it."""
+        claude_session([user("del & echo %PATH%")], "win")
+        calls = []
+        saved = (N.WINDOWS, N.sys.stdout, subprocess.call, os.getcwd())
+        import io
+        import shutil
+        which = shutil.which
+        out = io.StringIO()
+        out.isatty = lambda: True
+        try:
+            os.chdir(CWD)
+            N.WINDOWS, N.sys.stdout, subprocess.call, shutil.which = True, out, lambda a, **k: calls.append(a) or 0, lambda n: n + ".cmd"
+            with self.assertRaises(SystemExit):
+                N.run_pass(["codex", "--run"])
+        finally:
+            N.WINDOWS, N.sys.stdout, subprocess.call = saved[:3]
+            shutil.which = which
+            os.chdir(saved[3])
+        (program, prompt), = calls
+        self.assertEqual(program, "codex.cmd")
+        self.assertRegex(prompt, r"^Read [^\n]+\.md and continue the work it describes\.$")
+        self.assertNotIn("PATH", prompt)
 
     def test_settings_with_comments_are_left_alone(self):
         home = os.path.join(TMP, "h2")
@@ -309,6 +396,23 @@ class CodexFooter(unittest.TestCase):
             for row in t["children"]:
                 self.assertEqual(row["children"][-1]["props"], {"maxLines": 1})
 
+    @unittest.skipUnless(WINDOWS, "Windows consoles")
+    def test_width_of_another_console(self):
+        other = subprocess.Popen([N.sys.executable, "-c", "import time; time.sleep(30)"], creationflags=subprocess.CREATE_NEW_CONSOLE)
+        try:
+            time.sleep(2)
+            # in a process of its own: looking gives up the console of whoever looks
+            r = subprocess.run([N.sys.executable, "-c", "import nibble; print(nibble.Terminal.console(%d), nibble.Terminal.console(%d))" % (other.pid, 2 ** 30)],
+                               stdout=subprocess.PIPE, check=True, cwd=os.path.dirname(os.path.abspath(N.__file__)))
+            width, none = map(int, r.stdout.split())
+            self.assertGreater(width, 20)
+            self.assertEqual(none, 0)
+            self.assertIsNone(other.poll())
+        finally:
+            other.kill()
+            other.wait()
+
+    @unittest.skipIf(WINDOWS, "uses pseudo-terminals")
     def test_width_comes_from_the_narrowest_codex_window(self):
         import pty
         import fcntl
@@ -328,8 +432,7 @@ class CodexFooter(unittest.TestCase):
         self.assertEqual(term.cols(), 100)
 
     def test_install_on_a_terminal_without_utf8(self):
-        env = {k: v for k, v in os.environ.items() if k not in ("NIBBLE_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME")}
-        env.update(HOME=os.path.join(TMP, "latin"), PATH="/usr/bin:/bin", PYTHONIOENCODING="ascii")
+        env = clean_env(os.path.join(TMP, "latin"), PYTHONIOENCODING="ascii")
         subprocess.run([N.sys.executable, N.__file__, "install", "--lang", "tr"], env=env, check=True, stdout=subprocess.DEVNULL)
 
 
