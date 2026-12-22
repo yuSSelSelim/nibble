@@ -20,7 +20,7 @@ import re
 import sys
 import time
 
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 HOME = os.path.expanduser("~")
 ROOT = os.environ.get("NIBBLE_HOME") or os.path.join(HOME, ".nibble")
 CACHE = os.path.join(ROOT, "cache")
@@ -171,6 +171,14 @@ def short_model(name):
     return name
 
 
+PREAMBLE = re.compile(r"""^\s*(?:(?:cd\s+(?:"[^"]*"|'[^']*'|(?:\\.|[^\s;&|])+)\s*(?:&&|;|\n)|(?:export\s+)?[A-Za-z_]\w*=(?:"[^"]*"|'[^']*'|[^\s;&|]*)(?:\s*(?:&&|;)|(?=\s)))\s*)+""")
+
+
+def gist(command):
+    """Drop a leading `cd somewhere &&` and VAR=value: the command after it is what matters."""
+    return PREAMBLE.sub("", command) or command
+
+
 def brief(name, args):
     """One readable label for a tool call: 'Bash npm test'."""
     if isinstance(args, str):
@@ -185,7 +193,7 @@ def brief(name, args):
         if isinstance(v, list):
             v = " ".join(map(str, v[-1:]))
         if isinstance(v, str) and v.strip():
-            v = os.path.basename(v.rstrip("/")) if key in ("file_path", "path") else v
+            v = os.path.basename(v.rstrip("/")) if key in ("file_path", "path") else gist(v) if key in ("command", "cmd") else v
             return clean("%s %s" % (label, v), 34)
     return clean(label, 34)
 
@@ -204,7 +212,7 @@ def script_label(code):
     tools = [t for t in SCRIPT_TOOL.findall(code) if t != "exec_command"]
     m = SCRIPT_CMD.search(code)
     if m and not (tools and "cmd" not in m.group(0) and "eval(" not in code):
-        return clean("Bash " + (m.group(1) or m.group(3)).replace("\\n", " "), 34)
+        return clean("Bash " + gist((m.group(1) or m.group(3)).replace("\\n", "\n")), 34)
     if tools:
         name = tools[-1]
         return {"web__run": "Web search", "view_image": "View image", "write_stdin": "Bash (wait)"}.get(name) or clean(name.split("__")[-1], 34)
@@ -410,7 +418,7 @@ def feed_agy(st, d):
             m = SKILL_PATH.search(value) if name in ("read_file", "view_file", "run_command") else None
             if m:
                 st["skill"] = clean(m.group(1), 28)
-            st["pend"][str(i)] = st["did"] = clean("%s %s" % (label, os.path.basename(value.rstrip("/")) if key.endswith(("Path", "File")) else value), 34)
+            st["pend"][str(i)] = st["did"] = clean("%s %s" % (label, os.path.basename(value.rstrip("/")) if key.endswith(("Path", "File")) else gist(value) if name == "run_command" else value), 34)
     elif kind not in AGY_NOT_RESULTS:  # one line per finished tool call
         if st["pend"]:
             st["pend"].pop(next(iter(st["pend"])))

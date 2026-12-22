@@ -108,6 +108,19 @@ def agy(kind="PLANNER_RESPONSE", calls=(), **k):
         {"name": n, "args": {x: json.dumps(y) for x, y in a.items()}} for n, a in calls]}, **k)
 
 
+class Labels(unittest.TestCase):
+    def test_the_command_that_matters_is_shown(self):
+        for command, want in (("cd /Volumes/SSD/x && npm test", "npm test"), ("cd '/a b/c'; ls", "ls"), ('cd "/a b" && FOO=1 BAR="x y" node a.js', "node a.js"),
+                              ("TMPDIR=/t python3 x.py", "python3 x.py"), ("export A=1 && make", "make"), ("cd /a\\ b && make", "make"),
+                              ("cd /only/this", "cd /only/this"), ("A=1", "A=1"), ("cdk deploy", "cdk deploy"), ("echo a=b && ls", "echo a=b && ls")):
+            self.assertEqual(N.brief("Bash", {"command": command}), "Bash " + want)
+        self.assertEqual(N.script_label("await eval(load(''))(`cd /a && rg x`)"), "Bash rg x")
+        started = time.time()
+        N.gist("A=" * 20000)
+        N.gist("cd " + "a" * 50000)
+        self.assertLess(time.time() - started, 1)
+
+
 class Robust(unittest.TestCase):
     def hook(self, data, **env):
         r = subprocess.run([N.sys.executable, N.__file__], input=data.encode(), stdout=subprocess.PIPE, env=dict(os.environ, **env))
