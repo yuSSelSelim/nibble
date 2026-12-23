@@ -20,7 +20,7 @@ import re
 import sys
 import time
 
-VERSION = "1.5.1"
+VERSION = "1.5.2"
 HOME = os.path.expanduser("~")
 ROOT = os.environ.get("NIBBLE_HOME") or os.path.join(HOME, ".nibble")
 CACHE = os.path.join(ROOT, "cache")
@@ -715,9 +715,22 @@ def headless_cli(command):
 
 def run_flags(command):
     """[model, keeps a log] from the flags of a headless run. The rest of the line, the prompt too, is dropped."""
-    words = command.split(None, 14)[:14]
-    m = re.search(r"(?:^| )(?:-m|--model)[ =]['\"]?([\w.:/-]{2,40})(?=['\" ]|$)", " ".join(words))
+    words = command.split(None, 60)[:60]
+    line = " ".join(words)
+    m = (re.search(r"""(?:^| )(?:-m|--model)[ =]['"]?([\w.:/-]{2,40})(?=['" ]|$)""", line)
+         or re.search(r"""(?:^| )(?:-c|--config)[ =]['"]?model ?= ?['"]?([\w.:/-]{2,40})(?=['" ]|$)""", line))
     return [m.group(1) if m else "", "--ephemeral" not in words]
+
+
+def default_model():
+    """The model Codex uses when a run does not name one."""
+    try:
+        with open(os.path.join(CODEX_DIR, "config.toml"), encoding="utf-8", errors="replace") as f:
+            top = re.split(r"(?m)^\s*\[", f.read(200000), maxsplit=1)[0]
+    except OSError:
+        return ""
+    m = re.search(r"""(?m)^\s*model\s*=\s*["']([\w.:/-]{2,40})["']""", top)
+    return m.group(1) if m else ""
 
 
 def launched_by(pid):
@@ -823,7 +836,7 @@ def headless(v, st, now, mine):
         key = str(pid)
         a = known.get(key)
         if not a or a.get("cli") != cli or abs(num(a.get("start")) - start) > 5:
-            a = known[key] = dict(fresh(), cli=cli, kind=cli, path="", model=model)
+            a = known[key] = dict(fresh(), cli=cli, kind=cli, path="", model=model or (default_model() if cli == "codex" else ""))
         seen.add(key)
         a["mine"] = v["cli"] != "codex" and (bool(mine) and mine in chain + mark or v["sid"] in mark)
         if not a["path"] and logs:

@@ -530,6 +530,20 @@ class Headless(unittest.TestCase):
         self.assertEqual(N.run_flags('codex exec --ephemeral --skip-git-repo-check -m gpt-5.5 -c x="y" secret words'), ["gpt-5.5", False])
         self.assertEqual(N.run_flags("agy --model=gemini-3-pro -p hello"), ["gemini-3-pro", True])
         self.assertEqual(N.run_flags("codex exec fix the bug"), ["", True])
+        far = "codex exec --ephemeral -C /tmp " + "-c a.b=1 " * 12 + "-m gpt-far words"
+        self.assertEqual(N.run_flags(far), ["gpt-far", False])
+        self.assertEqual(N.run_flags('codex exec -c model="gpt-c" words'), ["gpt-c", True])
+        self.assertEqual(N.run_flags('codex exec -c model_reasoning_effort="low" words'), ["", True])
+
+    def test_default_model(self):
+        saved, N.CODEX_DIR = N.CODEX_DIR, tempfile.mkdtemp(dir=TMP)
+        try:
+            self.assertEqual(N.default_model(), "")
+            with open(os.path.join(N.CODEX_DIR, "config.toml"), "w") as f:
+                f.write('model_provider = "x"\nmodel = "gpt-top"\n[profiles.a]\nmodel = "gpt-other"\n')
+            self.assertEqual(N.default_model(), "gpt-top")
+        finally:
+            N.CODEX_DIR = saved
 
     @unittest.skipIf(WINDOWS, "needs ps")
     def test_the_session_that_started_a_run(self):

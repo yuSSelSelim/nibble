@@ -25,7 +25,7 @@ Restart your CLIs. The installer tells you if `~/.local/bin` is missing from you
 ## What it shows
 
 - Model, effort, the tool running right now, the last skill used, repo and branch
-- Every running subagent with its model, tokens and current tool, including `codex exec` and `agy -p` runs the agent started itself (macOS and Linux)
+- Every running subagent with its model, tokens and current tool, including `codex exec` and `agy -p` runs the agent started itself (macOS and Linux). Codex saves nothing with `--ephemeral`, so those runs show model and time but no tokens
 - Context used, and in roughly how many steps it will be full
 - Tokens in and out, cache hit rate, cost
 - Usage limits, and when you will hit them at the current pace
