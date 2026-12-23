@@ -535,6 +535,16 @@ class Headless(unittest.TestCase):
         self.assertEqual(N.run_flags('codex exec -c model="gpt-c" words'), ["gpt-c", True])
         self.assertEqual(N.run_flags('codex exec -c model_reasoning_effort="low" words'), ["", True])
 
+    def test_renewal_time_stays_next_to_the_forecast(self):
+        now = float(int(time.time()) // 60 * 60)
+        renews = "\u21bb" + time.strftime("%H:%M", time.localtime(now + 265 * 60))
+        for used, early in ((3, False), (12, True), (100, False)):
+            v = N.new_view("claude")
+            v["limits"] = [dict(win=300, pct=used, reset=now + 265 * 60)]
+            text = "".join(s[0] for line in N.draw(v, [], None, 150, now, None, "tr") for s in line)
+            self.assertIn(renews, text)
+            self.assertEqual("biter" in text, early)
+
     def test_default_model(self):
         saved, N.CODEX_DIR = N.CODEX_DIR, tempfile.mkdtemp(dir=TMP)
         try:

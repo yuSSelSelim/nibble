@@ -20,7 +20,7 @@ import re
 import sys
 import time
 
-VERSION = "1.5.2"
+VERSION = "1.5.3"
 HOME = os.path.expanduser("~")
 ROOT = os.environ.get("NIBBLE_HOME") or os.path.join(HOME, ".nibble")
 CACHE = os.path.join(ROOT, "cache")
@@ -1323,6 +1323,14 @@ def sparkline(hist):
     return "".join(SPARK[min(7, int(s * 7.99 / max(steps)))] for s in steps)
 
 
+def clock(t, now):
+    """A moment as 21:00, or as 29.12 when it is most of a day away."""
+    try:
+        return time.strftime("%H:%M" if t - now < 72000 else "%d.%m", time.localtime(round(t / 60.0) * 60))
+    except (OverflowError, ValueError, OSError):  # a date no calendar has
+        return "?"
+
+
 def steps_left(v):
     grow = [b - a for a, b in zip(v["hist"], v["hist"][1:]) if b > a]
     if len(grow) < 3:
@@ -1430,11 +1438,11 @@ def draw(v, others, hop, cols, now, git=None, lang=None, rows=0):
         if q["win"] and togo > 0:
             gone = q["win"] * 60 - togo
             end = now - gone + gone * 100.0 / q["pct"] if q["pct"] >= 10 else 0
-            if gone > q["win"] * 6 and 0 < end < q["reset"] and q["pct"] < 100:
-                fmt = "%H:%M" if end - now < 72000 else "%d.%m"
-                s.append(S(" " + T["runs_out"].format(time.strftime(fmt, time.localtime(end))), BAD))
-            elif i == 0:
-                s.append(S(" ↻" + span(togo, T["units"]), DIM))
+            early = gone > q["win"] * 6 and 0 < end < q["reset"] and q["pct"] < 100
+            if i == 0 or early:  # when it renews, always as a clock time so it compares with the forecast
+                s.append(S(" ↻" + clock(q["reset"], now), MUTED))
+            if early:
+                s.append(S(" " + T["runs_out"].format(clock(end, now)), BAD))
         lims.append((3 + 3 * i, s))
     l2 = fit([(0, ctx), (5, fore), (1, tok), (4, money)] + lims, room)
 
