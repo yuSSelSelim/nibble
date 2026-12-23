@@ -20,7 +20,7 @@ import re
 import sys
 import time
 
-VERSION = "1.5.0"
+VERSION = "1.5.1"
 HOME = os.path.expanduser("~")
 ROOT = os.environ.get("NIBBLE_HOME") or os.path.join(HOME, ".nibble")
 CACHE = os.path.join(ROOT, "cache")
@@ -713,12 +713,38 @@ def headless_cli(command):
     return ""
 
 
+def run_flags(command):
+    """[model, keeps a log] from the flags of a headless run. The rest of the line, the prompt too, is dropped."""
+    words = command.split(None, 14)[:14]
+    m = re.search(r"(?:^| )(?:-m|--model)[ =]['\"]?([\w.:/-]{2,40})(?=['\" ]|$)", " ".join(words))
+    return [m.group(1) if m else "", "--ephemeral" not in words]
+
+
+def launched_by(pid):
+    """Claude Code marks the commands it starts with its pid and session id. The mark survives `&` and nohup,
+    which cut the family tie. Only these two values are kept from the environment."""
+    try:
+        with open("/proc/%d/environ" % pid, "rb") as f:
+            env = f.read()
+    except OSError:
+        import subprocess
+        try:
+            env = subprocess.run(["ps", "-E", "-ww", "-o", "command=", "-p", str(pid)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=1).stdout
+        except (OSError, subprocess.SubprocessError):
+            return []
+    boss = re.search(rb"(?:^|[\0\s])CLAUDE_PID=(\d+)", env)
+    sid = re.search(rb"(?:^|[\0\s])CLAUDE_CODE_SESSION_ID=([\w-]+)", env)
+    return ([int(boss.group(1))] if boss else []) + ([session_id(sid.group(1).decode())] if sid else [])
+
+
 def workers(now):
-    """CLIs running without a screen, as [cli, pid, start, ancestor pids]. All bars share one look every 3 s."""
+    """CLIs running without a screen, as [cli, pid, start, flags, pids above it, mark of the Claude
+    Code session that launched it]. All bars share one look every 3 s."""
     slot = os.path.join(CACHE, "workers.json")
     c = obj(load(slot))
+    before = [w for w in items(c.get("list")) if type(w) is list and len(w) == 6]  # older versions kept less
     if 0 <= now - num(c.get("t")) < 3:
-        return items(c.get("list"))
+        return before
     if WINDOWS:  # command lines of other programs are not cheaply readable there
         return []
     import subprocess
@@ -733,9 +759,10 @@ def workers(now):
             pid, parents[int(w[0])] = int(w[0]), int(w[1])
             cli = headless_cli(w[3])
             if cli:
-                found[pid] = [cli, pid, now - elapsed(w[2])]
+                found[pid] = [cli, pid, now - elapsed(w[2]), run_flags(w[3])]
         except (ValueError, IndexError):
             continue
+    marks = {w[1]: w[5] for w in before}
     result = []
     for pid, w in found.items():
         chain, up = [], parents.get(pid, 0)
@@ -743,7 +770,8 @@ def workers(now):
             chain.append(up)
             up = parents.get(up, 0)
         if not any(found.get(x, [""])[0] == w[0] for x in chain):  # a CLI's own helper process
-            result.append(w + [chain])
+            mark = marks[pid] if pid in marks else launched_by(pid)
+            result.append(w + [chain, mark])
     keep(slot, {"t": now, "list": result})  # never the command lines: they hold prompts
     return result
 
@@ -791,20 +819,20 @@ def headless(v, st, now, mine):
     if type(st.get("ext")) is not dict:
         st["ext"] = {}
     known, seen = st["ext"], set()
-    for cli, pid, start, chain in workers(now):
+    for cli, pid, start, (model, logs), chain, mark in workers(now):
         key = str(pid)
         a = known.get(key)
         if not a or a.get("cli") != cli or abs(num(a.get("start")) - start) > 5:
-            a = known[key] = dict(fresh(), cli=cli, kind=cli, path="")
+            a = known[key] = dict(fresh(), cli=cli, kind=cli, path="", model=model)
         seen.add(key)
-        a["mine"] = bool(mine) and mine in chain
-        if not a["path"]:
+        a["mine"] = v["cli"] != "codex" and (bool(mine) and mine in chain + mark or v["sid"] in mark)
+        if not a["path"] and logs:
             a["path"] = worker_log(cli, start, [x.get("path") for x in known.values()])
         if a["path"]:
             tail(a["path"], a, feed_codex if cli == "codex" else feed_agy, time.time() + 0.15)
         a["start"], a["live"] = start, True
         if not a["mine"]:
-            v["guests"].append(dict(cli=cli, state="working", tok=a["inp"] + a["out"], agents=0))
+            v["guests"].append(dict(cli=cli, state="working", tok=a["inp"] + a["out"], agents=0, start=start))
     for key in [k for k in known if k not in seen]:
         if known[key].get("live"):
             known[key].update(live=False, end=now)
@@ -1417,7 +1445,8 @@ def draw(v, others, hop, cols, now, git=None, lang=None, rows=0):
                 asks = any(o.get("state") == "asks" for o in mates)
                 s += [S(" " + (SPIN[frame % 4] if on else MARK[cli]) + " ", ACCENT[cli]),
                       S(cli + ("×%d" % len(mates) if len(mates) > 1 else ""), ACCENT[cli] if on else MUTED),
-                      S(" " + human(sum(num(o.get("tok")) for o in mates)) if any(num(o.get("tok")) for o in mates) else "", MUTED)]
+                      S(" " + (human(sum(num(o.get("tok")) for o in mates)) if any(num(o.get("tok")) for o in mates) else
+                              span(now - min(num(o.get("start"), now) for o in mates), T["units"]) if any(o.get("start") for o in mates) else ""), MUTED)]
                 n = sum(num(o.get("agents")) for o in mates)
                 if n:
                     s.append(S(" +%d" % n, MUTED))
@@ -1438,6 +1467,8 @@ def draw(v, others, hop, cols, now, git=None, lang=None, rows=0):
                 c.append(S(" " + clean(a["model"], 14), tone))
             if a["tok"]:
                 c.append(S(" " + human(a["tok"]), MUTED))
+            elif a.get("cli"):  # no log to read: at least say for how long it has been running
+                c.append(S(" " + span(now - a["start"], T["units"]), MUTED))
             small.append(list(c))
             if a["tool"]:
                 c.append(S(" " + clean(a["tool"], 18), DIM))
@@ -2355,8 +2386,9 @@ def run_doctor():
             on = False
         print("  %s %-12s %s" % ("✓" if on else "–", name, path))
     now = time.time()
-    for cli, pid, start, _ in workers(now):
-        print("  ◐ %-12s pid %d, %s, log %s" % (cli, pid, span(now - start), worker_log(cli, start, []) or "not found"))
+    for cli, pid, start, (model, logs), _, _ in workers(now):
+        log = (worker_log(cli, start, []) or "not found") if logs else "off (--ephemeral), so no tokens to show"
+        print("  ◐ %-12s pid %d, %s, %slog %s" % (cli, pid, span(now - start), model and model + ", ", log))
 
 
 def main():

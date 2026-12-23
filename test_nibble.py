@@ -2,6 +2,7 @@
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -488,13 +489,13 @@ class Headless(unittest.TestCase):
                 N.save(os.path.join(N.CACHE, "workers.json"), {"t": at, "list": listed})
                 N.save(os.path.join(N.CACHE, "s-claude-boss.json"), dict(N.obj(N.load(os.path.join(N.CACHE, "s-claude-boss.json"))), owner=me))
                 return N.view_claude({"session_id": "boss", "transcript_path": path, "cwd": CWD}, at)
-            v = view(now, [["codex", 11, now - 30, [5, me]], ["agy", 12, now - 2, [me]], ["codex", 13, now - 9000, [77]]])
+            v = view(now, [["codex", 11, now - 30, ["", True], [5, me], []], ["agy", 12, now - 2, ["", True], [], [4, "boss"]], ["codex", 13, now - 9000, ["gpt-far", False], [77], [78, "other"]]])
             self.assertEqual([(a["name"], a["model"], a["tok"], a["tool"]) for a in v["agents"]], [("codex", "gpt-x", 0, "Bash npm test"), ("agy", "gemini-x", 1000, "Read b.md")])
             self.assertEqual([g["cli"] for g in v["guests"]], ["codex"])  # someone else's run
             text = "".join(s[0] for line in N.draw(v, v["guests"], None, 150, now, None, "en") for s in line)
-            for want in ("2 agents running", "gpt-x", "gemini-x", "also on:"):
+            for want in ("2 agents running", "gpt-x", "gemini-x", "also on:", "2h30m"):
                 self.assertIn(want, text)
-            v = view(now + 5, [["agy", 12, now - 2, [me]]])
+            v = view(now + 5, [["agy", 12, now - 2, ["", True], [me], []]])
             self.assertEqual((len(v["agents"]), v["done"]), (1, 1))
             self.assertEqual(view(now + 60, [])["done"], 2)
             self.assertEqual(view(now + 300, [])["done"], 0)  # no "2 agents done" for the rest of the day
@@ -514,15 +515,33 @@ class Headless(unittest.TestCase):
             if os.path.exists(os.path.join(N.CACHE, "workers.json")):
                 os.remove(os.path.join(N.CACHE, "workers.json"))
             now = time.time()
-            (cli, pid, start, chain), = N.workers(now)
+            (cli, pid, start, flags, chain, mark), = N.workers(now)
             self.assertEqual((cli, pid), ("codex", p.pid))
             self.assertIn(os.getpid(), chain)
+            self.assertEqual(flags, ["", True])
             self.assertLess(abs(now - start), 5)
         finally:
             N.headless_cli = real
             p.kill()
             p.wait()
             os.remove(os.path.join(N.CACHE, "workers.json"))
+
+    def test_flags(self):
+        self.assertEqual(N.run_flags('codex exec --ephemeral --skip-git-repo-check -m gpt-5.5 -c x="y" secret words'), ["gpt-5.5", False])
+        self.assertEqual(N.run_flags("agy --model=gemini-3-pro -p hello"), ["gemini-3-pro", True])
+        self.assertEqual(N.run_flags("codex exec fix the bug"), ["", True])
+
+    @unittest.skipIf(WINDOWS, "needs ps")
+    def test_the_session_that_started_a_run(self):
+        env = dict(os.environ, CLAUDE_PID="4242", CLAUDE_CODE_SESSION_ID="ab-cd")
+        p = subprocess.Popen([sys.executable, "-c", "import time; print(1, flush=True); time.sleep(20)"], env=env, stdout=subprocess.PIPE)
+        try:
+            p.stdout.readline()
+            self.assertEqual(N.launched_by(p.pid), [4242, "abcd"])
+        finally:
+            p.kill()
+            p.wait()
+            p.stdout.close()
 
     def test_owner_skips_shells(self):
         table, N.processes = N.processes, lambda: {os.getppid(): (900001, "zsh"), 900001: (900002, "-bash"), 900002: (1, "claude")}
