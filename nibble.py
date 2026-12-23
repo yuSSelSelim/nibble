@@ -20,7 +20,7 @@ import re
 import sys
 import time
 
-VERSION = "1.4.1"
+VERSION = "1.5.0"
 HOME = os.path.expanduser("~")
 ROOT = os.environ.get("NIBBLE_HOME") or os.path.join(HOME, ".nibble")
 CACHE = os.path.join(ROOT, "cache")
@@ -30,11 +30,11 @@ AGY_DIR = os.path.join(HOME, ".gemini", "antigravity-cli")
 
 TEXT = {
     "en": dict(ready="ready", thinking="thinking", asks="needs your OK", waits="waiting on agents", agent="agent", agents="agents",
-               running="running", done="done", solo="no agents", finished="done", took="in {}", alone="nothing", steps="~{} steps left",
+               running="running", done="done", solo="no agents", finished="done", took="in {}", alone="nothing", steps="full in ~{} steps",
                empty="context almost full: /compact", others="also on:", runs_out="empty ~{}", hop="{0} has room ({1}%): nibble pass {0}", clash="same file:",
                week="7d", five="5h", cold="cache cold", more="+{} more", units=("d", "h", "m", "s")),
     "tr": dict(ready="hazır", thinking="düşünüyor", asks="onayını bekliyor", waits="ajanları bekliyor", agent="ajan", agents="ajan",
-               running="çalışıyor", done="bitti", solo="ajan yok", finished="bitti", took="{} sürdü", alone="yok", steps="~{} adım kaldı",
+               running="çalışıyor", done="bitti", solo="ajan yok", finished="bitti", took="{} sürdü", alone="yok", steps="~{} adımda dolar",
                empty="context doluyor: /compact", others="diğerleri:", runs_out="~{} biter", hop="{0} boşta (%{1}): nibble pass {0}", clash="çakışma:",
                week="7gün", five="5sa", cold="cache soğudu", more="+{} tane daha", units=("g", "sa", "dk", "sn")),
 }
@@ -482,11 +482,12 @@ def git_info(cwd):
 def new_view(cli):
     return dict(cli=cli, sid="", model="", effort="", state="ready", tool="", skill="", cwd="", inp=0, out=0,
                 hit=None, ctx=0, size=0, pct=0.0, cost=None, limits=[], agents=[], done=0, warm=None, mode="",
-                hist=[], start=0, act="", oops=False, since=0, took=0, cheer=False, who=cli, files={}, clash=[], now=0)
+                hist=[], start=0, act="", oops=False, since=0, took=0, cheer=False, who=cli, files={}, clash=[], now=0, guests=[])
 
 
 def view_claude(d, now):
     v = new_view("claude")
+    v["now"] = now
     cw, cost = obj(d.get("context_window")), obj(d.get("cost"))
     v["sid"] = session_id(d.get("session_id"))
     v["who"] = account()
@@ -525,7 +526,7 @@ def view_claude(d, now):
             a["live"] = still_busy(a, f, now)
             if a["live"] and (load(f[:-6] + ".meta.json", {}) or {}).get("finished"):
                 a["live"] = False
-    collect_agents(v, subs.values())
+    collect_agents(v, list(subs.values()) + headless(v, st, now, owner(st)))
     v["files"] = recent_files([main] + list(subs.values()), v["cwd"], now)
     v["inp"] = main["inp"] + sum(a["inp"] for a in subs.values())
     v["out"] = main["out"] + sum(a["out"] for a in subs.values())
@@ -545,12 +546,15 @@ def agent_files(base):
 
 
 def collect_agents(v, items):
+    items = list(items)
+    # Finished agents count while others from the same batch still run, and for two minutes after that.
+    recent = min([v["now"] - 120] + [a["start"] for a in items if a.get("live") and a["start"]])
     for a in items:
         if a.get("live"):
             v["agents"].append(dict(name=a.get("kind") or "agent", what=a.get("what") or "",
                                     model=short_model(a["model"]), tok=a["inp"] + a["out"],
-                                    tool=activity(a), start=a["start"]))
-        else:
+                                    tool=activity(a), start=a["start"], cli=a.get("cli") or ""))
+        elif num(a.get("end") or a.get("last")) >= recent:
             v["done"] += 1
     v["agents"].sort(key=lambda a: a["start"])
 
@@ -592,6 +596,7 @@ def remember(v, st):
 
 def view_agy(d, now):
     v = new_view("agy")
+    v["now"] = now
     cw, model = obj(d.get("context_window")), obj(d.get("model"))
     v["sid"] = session_id(d.get("conversation_id"), d.get("session_id"), "new")
     v["model"] = re.sub(r"\s*\((low|medium|high|max|thinking)\)$", "", str(model.get("display_name") or "Antigravity"), flags=re.I)
@@ -608,13 +613,19 @@ def view_agy(d, now):
     s = word(d.get("agent_state"))
     v["state"] = "asks" if d.get("tool_confirmation_pending") else "working" if s in ("working", "tool_use", "reviewing", "initializing") else "ready"
     v["tool"] = {"tool_use": "tool", "reviewing": "review"}.get(s, "")
-    for a in items(d.get("subagents")):
-        a = obj(a)
-        if a.get("status") == "running":
-            v["agents"].append(dict(name=clean(a.get("name") or a.get("role"), 18), what=clean(a.get("role"), 26),
-                                    model="", tok=0, tool="", start=0))
-        else:
-            v["done"] += 1
+    slot = os.path.join(CACHE, "s-agy-%s.json" % re.sub(r"\W", "", v["sid"]))
+    st = obj(load(slot, {}))
+    running, crew = obj(st.get("running")), []
+    for i, a in enumerate(items(d.get("subagents"))):  # agy gives no times, so note when each one stops running
+        a, key = obj(a), "%d" % i
+        live = a.get("status") == "running"
+        if live:
+            running[key] = 0
+        elif running.get(key) == 0:
+            running[key] = now
+        crew.append(dict(fresh(), live=live, kind=clean(a.get("name") or a.get("role"), 18), what=clean(a.get("role"), 26), end=num(running.get(key))))
+    st["running"] = running
+    collect_agents(v, crew + headless(v, st, now, owner(st)))
     for name, q in obj(d.get("quota")).items():
         q = obj(q)
         if q.get("disabled") or "remaining_fraction" not in q:
@@ -623,8 +634,6 @@ def view_agy(d, now):
         v["limits"].append(dict(win=win, name=clean(name, 10), pct=100 * (1 - num(q["remaining_fraction"], 1)),
                                 reset=now + num(q.get("reset_in_seconds"))))
     v["limits"] = sorted(v["limits"], key=lambda q: -q["pct"])[:2]
-    slot = os.path.join(CACHE, "s-agy-%s.json" % re.sub(r"\W", "", v["sid"]))
-    st = load(slot, {}) or {}
     log, path = st.setdefault("log", fresh()), word(d.get("transcript_path"))
     if path:
         tail(path, log, feed_agy, time.time() + 0.35)
@@ -679,6 +688,129 @@ def processes():
         if len(p) == 3:
             table[int(p[0])] = (int(p[1]), os.path.basename(p[2]))
     return table
+
+
+SHELLS = ("sh", "bash", "zsh", "dash", "fish", "ksh", "env", "nohup", "caffeinate", "timeout")
+
+
+def elapsed(text):
+    """ps prints elapsed time as [[days-]hours:]minutes:seconds."""
+    days, _, clock = text.rpartition("-")
+    total = 0
+    for part in clock.split(":"):
+        total = total * 60 + int(part)
+    return total + int(days or 0) * 86400
+
+
+def headless_cli(command):
+    """'codex' for `codex exec ...`, 'agy' for `agy -p ...`, else ''. Only the first few words are looked at."""
+    words = command.split(None, 14)[:14]
+    name = os.path.basename(words[0]).lower() if words else ""
+    if name == "codex" and ("exec" in words[1:] or words[1:2] == ["e"]):
+        return "codex"
+    if name in ("agy", "antigravity") and any(re.match(r"(?:-p|--print|--prompt)(?:=|$)", w) for w in words[1:]):
+        return "agy"
+    return ""
+
+
+def workers(now):
+    """CLIs running without a screen, as [cli, pid, start, ancestor pids]. All bars share one look every 3 s."""
+    slot = os.path.join(CACHE, "workers.json")
+    c = obj(load(slot))
+    if 0 <= now - num(c.get("t")) < 3:
+        return items(c.get("list"))
+    if WINDOWS:  # command lines of other programs are not cheaply readable there
+        return []
+    import subprocess
+    try:
+        out = subprocess.run(["ps", "-axo", "pid=,ppid=,etime=,command="], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=1.5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    parents, found = {}, {}
+    for line in out.decode("utf-8", "replace").splitlines():
+        w = line.split(None, 3)
+        try:
+            pid, parents[int(w[0])] = int(w[0]), int(w[1])
+            cli = headless_cli(w[3])
+            if cli:
+                found[pid] = [cli, pid, now - elapsed(w[2])]
+        except (ValueError, IndexError):
+            continue
+    result = []
+    for pid, w in found.items():
+        chain, up = [], parents.get(pid, 0)
+        while up > 1 and len(chain) < 20:
+            chain.append(up)
+            up = parents.get(up, 0)
+        if not any(found.get(x, [""])[0] == w[0] for x in chain):  # a CLI's own helper process
+            result.append(w + [chain])
+    keep(slot, {"t": now, "list": result})  # never the command lines: they hold prompts
+    return result
+
+
+def owner(st):
+    """The CLI process this bar belongs to: the nearest ancestor that is not a shell."""
+    pid = int(num(st.get("owner")))
+    if pid and alive(pid):
+        return pid
+    if WINDOWS:
+        return 0
+    table, pid = processes(), os.getppid()
+    while pid in table and table[pid][1].lstrip("-") in SHELLS:
+        pid = table[pid][0]
+    st["owner"] = pid if pid > 1 else 0
+    return st["owner"]
+
+
+def worker_log(cli, start, taken):
+    """The log a headless run writes: the one that began when the process did."""
+    best = []
+    if cli == "codex":
+        for day in {time.strftime("%Y/%m/%d", time.localtime(start + x)) for x in (0, 60)}:
+            folder = os.path.join(CODEX_DIR, "sessions", *day.split("/"))
+            for name in os.listdir(folder) if os.path.isdir(folder) else []:
+                m = re.match(r"rollout-(\d+-\d+-\d+T\d+-\d+-\d+)-.*\.jsonl$", name)
+                if m:
+                    best.append((time.mktime(time.strptime(m.group(1), "%Y-%m-%dT%H-%M-%S")) - start, os.path.join(folder, name)))
+    else:
+        base = os.path.join(AGY_DIR, "brain")
+        for e in os.scandir(base) if os.path.isdir(base) else []:
+            if e.stat().st_mtime >= start - 5:
+                path = os.path.join(e.path, ".system_generated", "logs", "transcript.jsonl")
+                try:
+                    with open(path, "rb") as f:
+                        best.append((stamp(obj(json.loads(f.readline())).get("created_at")) - start, path))
+                except (OSError, ValueError):
+                    pass
+    best = [(abs(gap), path) for gap, path in best if -4 <= gap <= 45 and path not in taken]
+    return min(best)[1] if best else ""
+
+
+def headless(v, st, now, mine):
+    """Follow `codex exec` and `agy -p` runs. Ours come back as agents; the rest go to v["guests"]."""
+    if type(st.get("ext")) is not dict:
+        st["ext"] = {}
+    known, seen = st["ext"], set()
+    for cli, pid, start, chain in workers(now):
+        key = str(pid)
+        a = known.get(key)
+        if not a or a.get("cli") != cli or abs(num(a.get("start")) - start) > 5:
+            a = known[key] = dict(fresh(), cli=cli, kind=cli, path="")
+        seen.add(key)
+        a["mine"] = bool(mine) and mine in chain
+        if not a["path"]:
+            a["path"] = worker_log(cli, start, [x.get("path") for x in known.values()])
+        if a["path"]:
+            tail(a["path"], a, feed_codex if cli == "codex" else feed_agy, time.time() + 0.15)
+        a["start"], a["live"] = start, True
+        if not a["mine"]:
+            v["guests"].append(dict(cli=cli, state="working", tok=a["inp"] + a["out"], agents=0))
+    for key in [k for k in known if k not in seen]:
+        if known[key].get("live"):
+            known[key].update(live=False, end=now)
+        elif now - num(known[key].get("end")) > 600:
+            del known[key]
+    return [a for a in known.values() if a.get("mine")]
 
 
 def alive(pid):
@@ -755,6 +887,7 @@ class Codex:
 
     def view(self, s, now):
         v = new_view("codex")
+        v["now"] = now
         t = obj(s.get("thread"))
         m, usage = obj(t.get("model")), obj(t.get("usage"))
         ctx, tot = obj(usage.get("context")), obj(usage.get("total"))
@@ -789,6 +922,7 @@ class Codex:
             a["model"] = a["model"] or model or ""
             a["live"] = still_busy(a, f or "", now)
             subs.append(a)
+        headless(v, main, now, None)
         collect_agents(v, subs)
         v["files"] = recent_files([main] + subs, v["cwd"], now)
         v["inp"] += sum(a["inp"] for a in subs)
@@ -1110,7 +1244,9 @@ def critter(v, f, rows=4):
             if a is None and b is None:
                 cell = chars.get((r_, x), (" ", None)) + (None,)
             else:
-                cell = ("▄", b, None) if a is None else ("▀", a, None) if b is None else ("█", a, None) if a == b else ("▀", a, b)
+                # Some terminals draw block characters a little short of the cell's top. So the upper colour is
+                # always the background when there are two, and a full cell is a coloured space.
+                cell = ("▄", b, None) if a is None else ("▀", a, None) if b is None else (" ", None, a) if a == b else ("▄", b, a)
             if line and line[-1][1:3] == cell[1:]:
                 line[-1] = (line[-1][0] + cell[0],) + line[-1][1:]
             else:
@@ -1215,7 +1351,7 @@ def draw(v, others, hop, cols, now, git=None, lang=None, rows=0):
     else:
         doing = [S("○ " + T["ready"], DIM)]
     skill = [S("✦ ", PINK), S(v["skill"], PINK)] if v["skill"] else []
-    where = [S(clean(os.path.basename(v["cwd"].rstrip("/")) or "~", 22), MUTED)] if v["cwd"] else []
+    where = [S("~" if os.path.normpath(v["cwd"]) == os.path.normpath(HOME) else clean(os.path.basename(v["cwd"].rstrip("/")) or "/", 22), MUTED)] if v["cwd"] else []
     if git:
         where += [S(" › ", DIM), S(clean(git["branch"], 22), FG)]
         if git["dirty"]:
@@ -1281,7 +1417,7 @@ def draw(v, others, hop, cols, now, git=None, lang=None, rows=0):
                 asks = any(o.get("state") == "asks" for o in mates)
                 s += [S(" " + (SPIN[frame % 4] if on else MARK[cli]) + " ", ACCENT[cli]),
                       S(cli + ("×%d" % len(mates) if len(mates) > 1 else ""), ACCENT[cli] if on else MUTED),
-                      S(" " + human(sum(num(o.get("tok")) for o in mates)), MUTED)]
+                      S(" " + human(sum(num(o.get("tok")) for o in mates)) if any(num(o.get("tok")) for o in mates) else "", MUTED)]
                 n = sum(num(o.get("agents")) for o in mates)
                 if n:
                     s.append(S(" +%d" % n, MUTED))
@@ -1296,9 +1432,10 @@ def draw(v, others, hop, cols, now, git=None, lang=None, rows=0):
             head.append(S(" · %d %s" % (v["done"], T["done"]), DIM))
         chips, small = [], []
         for i, a in enumerate(v["agents"]):
-            c = [S(SPIN[(frame + i) % 4] + " ", accent), S(a["name"], FG)]
+            tone = ACCENT.get(a.get("cli"), accent)
+            c = [S(SPIN[(frame + i) % 4] + " ", tone), S(a["name"], tone if a.get("cli") else FG)]
             if a["model"]:
-                c.append(S(" " + clean(a["model"], 14), accent))
+                c.append(S(" " + clean(a["model"], 14), tone))
             if a["tok"]:
                 c.append(S(" " + human(a["tok"]), MUTED))
             small.append(list(c))
@@ -1436,6 +1573,8 @@ def trouble(e):
 def hook_text(d, now):
     v = view_agy(d, now) if d.get("product") == "antigravity" or "agent_state" in d else view_claude(d, now)
     others, hop = share(v, now)
+    others += v["guests"]
+
     def env_int(name, default):
         value = os.environ.get(name, "")
         return int(value) if value.isdigit() else default
@@ -1524,6 +1663,7 @@ def run_codex():
         now = time.time()
         v = codex.view(obj(state), now)
         others, hop = share(v, now)
+        others += v["guests"]
         cols = max(20, term.cols() - 4)
         t = tree(draw(v, others, hop, cols, now, git_info(v["cwd"])))
         while nodes(t) > 250 and cols > 40:  # Codex rejects trees above 256 nodes
@@ -2214,6 +2354,9 @@ def run_doctor():
         except OSError:
             on = False
         print("  %s %-12s %s" % ("✓" if on else "–", name, path))
+    now = time.time()
+    for cli, pid, start, _ in workers(now):
+        print("  ◐ %-12s pid %d, %s, log %s" % (cli, pid, span(now - start), worker_log(cli, start, []) or "not found"))
 
 
 def main():

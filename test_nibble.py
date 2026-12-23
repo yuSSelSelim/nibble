@@ -85,6 +85,15 @@ class Bar(unittest.TestCase):
         self.assertEqual(N.pose(b), "clash")
         self.assertEqual(N.recent_files([st], CWD, now + 1000), {})  # old edits do not count
 
+    def test_no_gap_can_show_the_wrong_colour(self):
+        """VS Code draws block characters a little short of the cell top: the background must be the upper pixel."""
+        for i in range(42):
+            v, _, _ = N.demo_view(i, 1e9)
+            v["now"] = 1e9
+            for line in N.critter(v, i):
+                for text, fg, bg, _ in line:
+                    self.assertFalse("█" in text or ("▀" in text and bg))
+
     def test_every_frame_fits(self):
         for i in range(42):
             for cols in (40, 74, 90, 140, 200):
@@ -447,6 +456,80 @@ class CodexFooter(unittest.TestCase):
     def test_install_on_a_terminal_without_utf8(self):
         env = clean_env(os.path.join(TMP, "latin"), PYTHONIOENCODING="ascii")
         subprocess.run([N.sys.executable, N.__file__, "install", "--lang", "tr"], env=env, check=True, stdout=subprocess.DEVNULL)
+
+
+class Headless(unittest.TestCase):
+    """`codex exec` and `agy -p` draw no bar of their own, so the others have to notice them."""
+
+    def test_which_commands_count(self):
+        for command, cli in (("codex exec fix it", "codex"), ("/opt/x/codex --yolo -m gpt exec -", "codex"), ("codex e hi", "codex"), ("codex", ""),
+                             ("codex app-server", ""), ("node /x/codex exec hi", ""), ("/bin/zsh -c codex exec hi", ""), ("agy -p hi", "agy"),
+                             ("/u/bin/agy --model g --print hi", "agy"), ("agy", ""), ("agy explain -p", "agy"), ("vim codex exec", ""), ("", "")):
+            self.assertEqual(N.headless_cli(command), cli, command)
+        for text, seconds in (("05", 5), ("02:05", 125), ("1:00:00", 3600), ("2-03:04:05", 183845)):
+            self.assertEqual(N.elapsed(text), seconds)
+
+    def test_shown_as_agent_then_fades(self):
+        now = time.time()
+        N.CODEX_DIR, saved, saved_agy = os.path.join(TMP, "cx"), N.CODEX_DIR, N.AGY_DIR
+        N.AGY_DIR = os.path.join(TMP, "ag")
+        try:
+            day = os.path.join(N.CODEX_DIR, "sessions", time.strftime("%Y/%m/%d", time.localtime(now - 30)))
+            os.makedirs(day)
+            with open(os.path.join(day, "rollout-%s-u1.jsonl" % time.strftime("%Y-%m-%dT%H-%M-%S", time.localtime(now - 29))), "w") as f:
+                f.write(json.dumps({"timestamp": iso(), "type": "turn_context", "payload": {"model": "gpt-x"}}) + "\n" + json.dumps(script("eval(x)(`npm test`)")) + "\n")
+            log = os.path.join(N.AGY_DIR, "brain", "u2", ".system_generated", "logs")
+            os.makedirs(log)
+            with open(log + "/transcript.jsonl", "w") as f:
+                f.write(json.dumps(agy("USER_INPUT", content="x")) + "\n" + json.dumps(agy(calls=[("read_file", {"Path": "/a/b.md"})], model="gemini-x", input_tokens=700, output_tokens=300)) + "\n")
+            me, path = os.getpid(), claude_session([user("go")], "boss")
+
+            def view(at, listed):
+                N.save(os.path.join(N.CACHE, "workers.json"), {"t": at, "list": listed})
+                N.save(os.path.join(N.CACHE, "s-claude-boss.json"), dict(N.obj(N.load(os.path.join(N.CACHE, "s-claude-boss.json"))), owner=me))
+                return N.view_claude({"session_id": "boss", "transcript_path": path, "cwd": CWD}, at)
+            v = view(now, [["codex", 11, now - 30, [5, me]], ["agy", 12, now - 2, [me]], ["codex", 13, now - 9000, [77]]])
+            self.assertEqual([(a["name"], a["model"], a["tok"], a["tool"]) for a in v["agents"]], [("codex", "gpt-x", 0, "Bash npm test"), ("agy", "gemini-x", 1000, "Read b.md")])
+            self.assertEqual([g["cli"] for g in v["guests"]], ["codex"])  # someone else's run
+            text = "".join(s[0] for line in N.draw(v, v["guests"], None, 150, now, None, "en") for s in line)
+            for want in ("2 agents running", "gpt-x", "gemini-x", "also on:"):
+                self.assertIn(want, text)
+            v = view(now + 5, [["agy", 12, now - 2, [me]]])
+            self.assertEqual((len(v["agents"]), v["done"]), (1, 1))
+            self.assertEqual(view(now + 60, [])["done"], 2)
+            self.assertEqual(view(now + 300, [])["done"], 0)  # no "2 agents done" for the rest of the day
+        finally:
+            N.CODEX_DIR, N.AGY_DIR = saved, saved_agy
+            os.remove(os.path.join(N.CACHE, "workers.json"))
+
+    @unittest.skipIf(WINDOWS, "needs ps")
+    def test_found_in_the_process_table(self):
+        name = os.path.join(TMP, "fake-codex")
+        import shutil
+        shutil.copy("/bin/sleep", name)
+        p = subprocess.Popen(["codex", "7"], executable=name)
+        try:
+            real, N.headless_cli = N.headless_cli, lambda c: "codex" if c.split()[:2] == ["codex", "7"] else ""
+            time.sleep(1.2)
+            if os.path.exists(os.path.join(N.CACHE, "workers.json")):
+                os.remove(os.path.join(N.CACHE, "workers.json"))
+            now = time.time()
+            (cli, pid, start, chain), = N.workers(now)
+            self.assertEqual((cli, pid), ("codex", p.pid))
+            self.assertIn(os.getpid(), chain)
+            self.assertLess(abs(now - start), 5)
+        finally:
+            N.headless_cli = real
+            p.kill()
+            p.wait()
+            os.remove(os.path.join(N.CACHE, "workers.json"))
+
+    def test_owner_skips_shells(self):
+        table, N.processes = N.processes, lambda: {os.getppid(): (900001, "zsh"), 900001: (900002, "-bash"), 900002: (1, "claude")}
+        try:
+            self.assertEqual(N.owner({}), 0 if WINDOWS else 900002)
+        finally:
+            N.processes = table
 
 
 class Pass(unittest.TestCase):
