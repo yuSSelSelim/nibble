@@ -41,7 +41,21 @@ Two sessions that edit the same file within 15 minutes both get a warning:
 ⚠ same file: ball.ts ← codex
 ```
 
-It warns you, not the agents, and it sees edits made with the CLIs' own editing tools. A file changed by a shell command such as `sed` goes unnoticed.
+It sees edits made with the CLIs' own editing tools. A file changed by a shell command such as `sed` goes unnoticed.
+
+The bar warns you. To tell the agents too:
+
+```bash
+nibble warn on      # nibble warn off removes it
+```
+
+After an edit, Claude Code and Codex then get a short note if another session changed that file in the last 15 minutes and is still open, or changed it since their own last edit:
+
+```
+nibble: you are not the only agent on this file. a codex session that is still open edited /app/ball.ts 9s ago. ...
+```
+
+It never blocks an edit, and each change is reported once. It is off by default because a note costs the agent about 80 tokens. It works in `claude -p` and `codex exec` too. In Codex, open `/hooks` once and trust it. `agy` cannot receive the note, but its edits are reported to the others while its bar is running.
 
 ## Hand work over
 

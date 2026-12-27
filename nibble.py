@@ -12,6 +12,7 @@ One file, standard library only, Python 3.9+. Local only: no network, no tokens 
   python3 nibble.py uninstall            put everything back
   nibble pass codex|claude|agy [--run]   hand the current work over to another CLI, no tokens spent
   nibble account work ~/.claude-work     add a second Claude Code account, then: nibble pass work
+  nibble warn on|off                     also tell the agents when two of them edit the same file
   python3 nibble.py doctor               show what is connected
 """
 import json
@@ -20,7 +21,7 @@ import re
 import sys
 import time
 
-VERSION = "1.5.3"
+VERSION = "1.6.0"
 HOME = os.path.expanduser("~")
 ROOT = os.environ.get("NIBBLE_HOME") or os.path.join(HOME, ".nibble")
 CACHE = os.path.join(ROOT, "cache")
@@ -986,7 +987,7 @@ def tidy(now):
             return
         with open(mark, "w"):
             pass
-        for folder in (CACHE, os.path.join(CACHE, "live")):
+        for folder in (CACHE, os.path.join(CACHE, "live"), os.path.join(CACHE, "edits")):
             for name in os.listdir(folder) if os.path.isdir(folder) else []:
                 f = os.path.join(folder, name)
                 age = now - os.path.getmtime(f)
@@ -994,6 +995,14 @@ def tidy(now):
                     os.remove(f)
     except OSError:
         pass
+
+
+def present(o, now):
+    """Is the session behind this live file still open?"""
+    age = now - num(o.get("t"))
+    if o.get("cli") == "agy" and num(o.get("pid")) and age < 43200:
+        return alive(int(o["pid"]))
+    return age < 15
 
 
 def share(v, now):
@@ -1020,16 +1029,9 @@ def share(v, now):
             continue
         f = os.path.join(live, name)
         o = load(f, {}) or {}
-        age = now - num(o.get("t"))
-        if o.get("cli") == "agy":
-            here = age < 15
-            if num(o.get("pid")) and age < 43200:
-                here = alive(int(o["pid"]))
-        else:
-            here = age < 15
-        if here:
+        if present(o, now):
             others.append(o)
-        elif age > 86400:
+        elif now - num(o.get("t")) > 86400:
             try:
                 os.remove(f)
             except OSError:
@@ -1047,6 +1049,50 @@ def share(v, now):
         if free:
             hop = (min(free)[1], int(min(free)[0]))
     return others, hop
+
+
+def after_edit(d, now):
+    """Hook that runs after an edit in Claude Code or Codex: note the edit, and return a line for the agent
+    if another session changed the same file in the last 15 minutes and is still open, or did so since
+    this session's own last edit of it. Once per change."""
+    a, cli = obj(d.get("tool_input")), "codex" if d.get("tool_name") == "apply_patch" else "claude"
+    names = PATCHED.findall(word(a.get("command"))) if cli == "codex" else [word(a.get("file_path") or a.get("notebook_path"))]
+    paths = {os.path.realpath(os.path.join(word(d.get("cwd")) or "/", n.strip())) for n in names if n.strip()}
+    if not paths:
+        return ""
+    folder, mine = os.path.join(CACHE, "edits"), "%s-%s.json" % (cli, session_id(d.get("session_id")))
+    me = obj(load(os.path.join(folder, mine)))
+    pid = int(num(me.get("pid")))
+    if not pid or not alive(pid):
+        pid = owner_pid(cli)
+    handed, theirs = obj(load(os.path.join(CACHE, "handed.json"))), {}
+    files = {f: t for f, t in obj(me.get("files")).items() if now - num(t) < 900}
+    for place in (folder, os.path.join(CACHE, "live")):
+        for name in os.listdir(place) if os.path.isdir(place) else []:
+            o = obj(load(os.path.join(place, name))) if name.endswith(".json") and name != mine else {}
+            who = word(o.get("cli"))
+            if place == folder:
+                if num(o.get("pid")) == pid:  # this session before a /clear
+                    continue
+                here = bool(num(o.get("pid"))) and alive(int(o["pid"]))
+            else:
+                here = present(o, now)
+            for path, t in obj(o.get("files")).items():
+                if now - num(t) < 900 and num(t) > num(handed.get(name[len(who) + 1:-5])) and (here or path in files and num(t) > files[path]):
+                    key = os.path.normcase(path)
+                    theirs[key] = max(theirs.get(key, (0, "", False)), (num(t), who, here))
+    told, found = obj(me.get("told")), []
+    for path in sorted(paths):
+        t, who, here = theirs.get(os.path.normcase(path), (0, "", False))
+        if t > num(told.get(path)):
+            told[path] = now
+            found.append("%s %s session%s edited %s %s ago" % ("another" if who == cli else "an" if who == "agy" else "a", who, " that is still open" if here else "", clean(path, 300), span(now - t)))
+    files.update((f, now) for f in paths)
+    keep(os.path.join(folder, mine), dict(cli=cli, pid=pid, files=files, told=told))
+    if not found:
+        return ""
+    return ("nibble: you are not the only agent on this file. %s. What you read earlier may be out of date: "
+            "re-read the file before you change it again, and keep the other agent's work." % "; ".join(found))
 
 
 # ---------------------------------------------------------------- drawing
@@ -1609,6 +1655,17 @@ def run_hook():
     except Exception as e:  # an exit code here would blank the bar, so say what broke instead
         text = "nibble: " + trouble(e)
     sys.stdout.buffer.write((text + "\n").encode("utf-8", "replace"))
+
+
+def run_after_edit():
+    """Whatever goes wrong here must not disturb the agent: no output means nothing to say."""
+    try:
+        text = after_edit(obj(json.loads(sys.stdin.buffer.read().decode("utf-8", "replace"))), time.time())
+    except Exception as e:
+        trouble(e)
+        text = ""
+    if text:
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": text}}))
 
 
 def trouble(e):
@@ -2211,6 +2268,59 @@ def set_json_status(path, block, key):
     return True
 
 
+def set_hook(path, matcher, on, slashes="/"):
+    """Add or remove our PostToolUse hook in a Claude Code settings.json or a Codex hooks.json."""
+    data = load(path, None)
+    if data is None and not (os.path.exists(path) and os.path.getsize(path)):
+        data = {}
+    hooks = data.get("hooks", {}) if isinstance(data, dict) else None
+    if not isinstance(hooks, dict) or not isinstance(hooks.get("PostToolUse", []), list):
+        return False  # not a shape we know: leave it alone
+    before = json.dumps(data)
+    groups = [g for g in hooks.get("PostToolUse", []) if not re.search(r"bar\.py\W* after-edit", json.dumps(g))]
+    if on:
+        groups.append({"matcher": matcher, "hooks": [{"type": "command", "command": bar_command(slashes) + " after-edit", "timeout": 5}]})
+    hooks = dict(hooks, PostToolUse=groups)
+    if not groups:
+        del hooks["PostToolUse"]
+    data["hooks"] = hooks
+    if not hooks:
+        del data["hooks"]
+    if json.dumps(data) == before or not (data or os.path.exists(path)):
+        return True
+    backup(path)
+    if data:
+        save(path, data, 2)
+    else:
+        os.remove(path)
+    return True
+
+
+def set_hooks(on):
+    """[(name, worked)] for every CLI that can pass a note to its agent. agy has no such hook."""
+    done = [(n, set_hook(os.path.join(d, "settings.json"), "Edit|Write|MultiEdit|NotebookEdit", on))
+            for n, d in accounts().items() if os.path.isdir(d)]
+    if os.path.isdir(CODEX_DIR):
+        done.append(("codex", set_hook(os.path.join(CODEX_DIR, "hooks.json"), "Edit|Write", on, "\\")))
+    return done
+
+
+def run_warn(args):
+    tr = language() == "tr"
+    if args not in (["on"], ["off"]):
+        print("nibble warn on|off    (%s)" % ("on" if _cfg.get("warn") else "off"))
+        return
+    if not os.path.exists(os.path.join(ROOT, "bar.py")):
+        sys.exit("önce: nibble install" if tr else "run nibble install first")
+    on = args == ["on"]
+    save(os.path.join(ROOT, "config.json"), dict(_cfg, warn=on), 2)
+    done = set_hooks(on)
+    for name, ok in done:
+        print("  %s %s" % ("✓" if ok else "–", name if ok else name + (": ayar dosyası okunamadı, dokunmadım" if tr else ": settings file left alone, not a shape I know")))
+    if on and ("codex", True) in done:
+        print("  Codex'te bir kez /hooks aç ve nibble'a güven, yoksa çalışmaz" if tr else "  in Codex, open /hooks once and trust nibble, or it will not run")
+
+
 def codex_toml(on):
     """Set or remove tui.status_line_provider without touching anything else in config.toml."""
     path = os.path.join(CODEX_DIR, "config.toml")
@@ -2262,6 +2372,8 @@ def run_account(args):
         sys.exit("bu klasör başka bir hesabın" if tr else "that folder already belongs to another account")
     if not set_json_status(os.path.join(folder, "settings.json"), claude_block(), name):
         sys.exit("ayar dosyası okunamadı, dokunmadım" if tr else "settings file is not plain JSON, left alone")
+    if _cfg.get("warn"):
+        set_hook(os.path.join(folder, "settings.json"), "Edit|Write|MultiEdit|NotebookEdit", True)
     cfg = dict(_cfg, accounts=dict(obj(_cfg.get("accounts")), **{name: folder}))
     save(os.path.join(ROOT, "config.json"), cfg, 2)
     print("✓ %s  %s" % (name, folder))
@@ -2352,6 +2464,8 @@ def run_install(args):
             else:
                 say("Codex", False, "son adım sende: Codex'te /statusline → status line provider → nibble" if tr else
                     "one step left: in Codex, /statusline -> status line provider -> nibble")
+    if _cfg.get("warn"):
+        set_hooks(True)
     found = shutil.which("nibble")
     on_path = not taken and found and os.path.normcase(os.path.realpath(found)) in [os.path.normcase(os.path.realpath(f)) for f in files]
     call = "nibble" if on_path else ("python " if WINDOWS else "python3 ") + me if taken else short
@@ -2366,6 +2480,7 @@ def run_install(args):
 
 
 def run_uninstall():
+    set_hooks(False)
     saved = load(os.path.join(ROOT, "previous.json"), {}) or {}
     for key, path in [(n, os.path.join(d, "settings.json")) for n, d in accounts().items()] + [("agy", os.path.join(AGY_DIR, "settings.json"))]:
         data = load(path)
@@ -2406,6 +2521,7 @@ def run_doctor():
         except OSError:
             on = False
         print("  %s %-12s %s" % ("✓" if on else "–", name, path))
+    print("  %s warn         %s" % (("✓", "on") if _cfg.get("warn") else ("–", "off")))
     now = time.time()
     for cli, pid, start, (model, logs), _, _ in workers(now):
         log = (worker_log(cli, start, []) or "not found") if logs else "off (--ephemeral), so no tokens to show"
@@ -2425,6 +2541,10 @@ def main():
         run_codex()
     elif cmd == "account":
         run_account(sys.argv[2:])
+    elif cmd == "after-edit":
+        run_after_edit()
+    elif cmd == "warn":
+        run_warn(sys.argv[2:])
     elif cmd == "pass":
         run_pass(sys.argv[2:])
     elif cmd == "demo":

@@ -505,10 +505,7 @@ class Headless(unittest.TestCase):
 
     @unittest.skipIf(WINDOWS, "needs ps")
     def test_found_in_the_process_table(self):
-        name = os.path.join(TMP, "fake-codex")
-        import shutil
-        shutil.copy("/bin/sleep", name)
-        p = subprocess.Popen(["codex", "7"], executable=name)
+        p = subprocess.Popen(["codex", "7"], executable="/bin/sleep")  # recent macOS kills a copy of it
         try:
             real, N.headless_cli = N.headless_cli, lambda c: "codex" if c.split()[:2] == ["codex", "7"] else ""
             time.sleep(1.2)
@@ -573,6 +570,88 @@ class Headless(unittest.TestCase):
             self.assertEqual(N.owner({}), 0 if WINDOWS else 900002)
         finally:
             N.processes = table
+
+
+class Warn(unittest.TestCase):
+    """The note an agent gets when another open session changed the file it just edited."""
+
+    def setUp(self):
+        for folder in ("edits", "live"):
+            N.keep(os.path.join(N.CACHE, folder, "x.json"), {})
+            for name in os.listdir(os.path.join(N.CACHE, folder)):
+                os.remove(os.path.join(N.CACHE, folder, name))
+        self.now, self.pid, self.owner = time.time(), os.getpid(), N.owner_pid
+        N.owner_pid = lambda name: self.pid
+
+    def tearDown(self):
+        N.owner_pid = self.owner
+
+    def claude(self, sid="a", file="ball.ts", later=0):
+        return N.after_edit({"session_id": sid, "cwd": CWD, "tool_name": "Edit", "tool_input": {"file_path": os.path.join(CWD, file)}}, self.now + later)
+
+    def codex(self, sid="b", file="ball.ts", later=0):
+        patch = "*** Begin Patch\n*** Update File: %s\n@@\n-a\n+b\n*** End Patch" % file
+        return N.after_edit({"session_id": sid, "cwd": CWD, "tool_name": "apply_patch", "tool_input": {"command": patch}}, self.now + later)
+
+    def test_each_change_is_told_once(self):
+        self.assertEqual(self.claude(), "")
+        self.pid = os.getppid()
+        self.assertEqual(self.codex(file="other.ts"), "")
+        self.assertIn("a claude session that is still open edited %s 2m ago" % os.path.join(CWD, "ball.ts"), self.codex(later=120))
+        self.assertEqual(self.codex(later=130), "")
+        self.pid = os.getpid()
+        self.assertIn("a codex session", self.claude(later=140))
+        self.assertEqual(self.claude(later=150), "")
+
+    def test_no_note_about_old_closed_or_own_work(self):
+        self.claude()
+        self.assertEqual(self.claude("after-clear"), "")  # same process
+        self.pid = os.getppid()
+        self.assertEqual(self.codex(later=1000), "")
+        N.keep(os.path.join(N.CACHE, "edits", "claude-gone.json"), dict(cli="claude", pid=2 ** 22 + 1, files={os.path.join(CWD, "c.ts"): self.now}))
+        self.assertEqual(self.codex(file="c.ts"), "")
+
+    def test_change_behind_my_back_by_a_session_that_closed(self):
+        self.claude()
+        self.pid = 2 ** 22 + 1
+        self.codex(later=10)
+        self.pid = os.getpid()
+        self.assertIn("a codex session edited", self.claude(later=20))
+        self.assertEqual(self.claude(later=30), "")
+
+    def test_sessions_known_only_from_their_bar(self):
+        N.keep(os.path.join(N.CACHE, "live", "agy-z.json"), dict(cli="agy", t=self.now, files={os.path.join(CWD, "ball.ts"): self.now - 60}))
+        self.assertIn("an agy session", self.claude())
+
+    def test_bad_input_says_nothing(self):
+        for text in ("", "[]", "{", '{"tool_input": 3}', '{"tool_input": {"file_path": 5}}'):
+            r = subprocess.run([sys.executable, N.__file__, "after-edit"], input=text.encode(), stdout=subprocess.PIPE, check=True)
+            self.assertEqual(r.stdout, b"", text)
+
+    def test_on_and_off(self):
+        home = os.path.join(TMP, "warn home")
+        os.makedirs(home + "/.claude")
+        os.makedirs(home + "/.codex")
+        mine = {"hooks": {"PostToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "mine"}]}]}}
+        N.save(home + "/.claude/settings.json", mine)
+
+        def run(*args):
+            subprocess.run([sys.executable, N.__file__] + list(args), env=clean_env(home), check=True, stdout=subprocess.DEVNULL)
+
+        run("install")
+        self.assertEqual(N.load(home + "/.claude/settings.json")["hooks"], mine["hooks"])  # off unless asked for
+        run("warn", "on")
+        run("install")
+        groups = N.load(home + "/.claude/settings.json")["hooks"]["PostToolUse"]
+        self.assertEqual((len(groups), groups[0]), (2, mine["hooks"]["PostToolUse"][0]))
+        self.assertEqual(len(N.load(home + "/.codex/hooks.json")["hooks"]["PostToolUse"]), 1)
+        edit = json.dumps({"session_id": "q", "cwd": home, "tool_name": "Write", "tool_input": {"file_path": home + "/f"}}).encode()
+        for shell in SHELLS:
+            subprocess.run(shell + [groups[1]["hooks"][0]["command"]], input=edit, env=clean_env(home), stdout=subprocess.PIPE, check=True)
+        self.assertTrue(os.path.exists(home + "/.nibble/cache/edits/claude-q.json"))
+        run("uninstall")
+        self.assertEqual(N.load(home + "/.claude/settings.json"), mine)
+        self.assertFalse(os.path.exists(home + "/.codex/hooks.json"))
 
 
 class Pass(unittest.TestCase):
