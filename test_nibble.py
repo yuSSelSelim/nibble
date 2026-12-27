@@ -611,6 +611,11 @@ class Warn(unittest.TestCase):
         N.keep(os.path.join(N.CACHE, "edits", "claude-gone.json"), dict(cli="claude", pid=2 ** 22 + 1, files={os.path.join(CWD, "c.ts"): self.now}))
         self.assertEqual(self.codex(file="c.ts"), "")
 
+    def test_backslashes_in_a_patch(self):
+        self.codex(file="src\\deep\\ball.ts")
+        files = N.load(os.path.join(N.CACHE, "edits", "codex-b.json"))["files"]
+        self.assertTrue(next(iter(files)).endswith("src\\deep\\ball.ts"), files)
+
     def test_change_behind_my_back_by_a_session_that_closed(self):
         self.claude()
         self.pid = 2 ** 22 + 1
@@ -622,6 +627,37 @@ class Warn(unittest.TestCase):
     def test_sessions_known_only_from_their_bar(self):
         N.keep(os.path.join(N.CACHE, "live", "agy-z.json"), dict(cli="agy", t=self.now, files={os.path.join(CWD, "ball.ts"): self.now - 60}))
         self.assertIn("an agy session", self.claude())
+
+    def test_same_file_in_another_worktree(self):
+        repo, tree = os.path.join(CWD, "repo"), os.path.join(CWD, "side tree")
+        git = ["git", "-c", "user.name=n", "-c", "user.email=n@n", "-C", repo]
+        os.makedirs(os.path.join(repo, "src"))
+        open(os.path.join(repo, "src", "a.ts"), "w").close()
+        for args in (["init", "-q"], ["add", "."], ["commit", "-qm", "x"], ["worktree", "add", "-qb", "side", tree]):
+            subprocess.run(git + args, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        here, there = os.path.join(repo, "src", "a.ts"), os.path.join(tree, "src", "a.ts")
+        self.assertEqual(N.in_repo(here), N.in_repo(there))
+        self.assertIsNone(N.in_repo(os.path.join(os.path.realpath(TMP), "no-repo.ts")))
+        self.assertEqual(self.claude(file=here), "")
+        self.pid = os.getppid()
+        self.assertEqual(self.codex(file=os.path.join(tree, "a.ts")), "")  # another path in the repo
+        note = self.codex(file=there, later=60)
+        self.assertIn("another worktree", note)
+        self.assertIn(os.path.realpath(here), note)
+        self.assertNotIn("not the only agent", note)
+        self.assertEqual(self.codex(file=there, later=70), "")
+        views = []
+        for cli, path in (("claude", here), ("codex", there)):
+            v = N.new_view(cli)
+            v.update(sid="w" + cli, now=self.now, files={os.path.realpath(path): self.now})
+            others, _ = N.share(v, self.now)
+            views.append(v)
+        self.assertEqual((v["clash"], [m[1:] for m in v["merge"]]), ([], [("claude", "a.ts")]))
+        for lang in ("en", "tr"):
+            for cols in (76, 100, 160):
+                lines = N.draw(v, others, None, cols, self.now, lang=lang)
+                self.assertTrue(all(N.width(line) <= cols for line in lines))
+        self.assertIn("birleştirirken", "".join(s[0] for line in lines for s in line))
 
     def test_bad_input_says_nothing(self):
         for text in ("", "[]", "{", '{"tool_input": 3}', '{"tool_input": {"file_path": 5}}'):

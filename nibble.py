@@ -21,7 +21,7 @@ import re
 import sys
 import time
 
-VERSION = "1.6.0"
+VERSION = "1.7.0"
 HOME = os.path.expanduser("~")
 ROOT = os.environ.get("NIBBLE_HOME") or os.path.join(HOME, ".nibble")
 CACHE = os.path.join(ROOT, "cache")
@@ -32,11 +32,11 @@ AGY_DIR = os.path.join(HOME, ".gemini", "antigravity-cli")
 TEXT = {
     "en": dict(ready="ready", thinking="thinking", asks="needs your OK", waits="waiting on agents", agent="agent", agents="agents",
                running="running", done="done", solo="no agents", finished="done", took="in {}", alone="nothing", steps="full in ~{} steps",
-               empty="context almost full: /compact", others="also on:", runs_out="empty ~{}", hop="{0} has room ({1}%): nibble pass {0}", clash="same file:",
+               empty="context almost full: /compact", others="also on:", runs_out="empty ~{}", hop="{0} has room ({1}%): nibble pass {0}", clash="same file:", merge="will meet in a merge:",
                week="7d", five="5h", cold="cache cold", more="+{} more", units=("d", "h", "m", "s")),
     "tr": dict(ready="hazır", thinking="düşünüyor", asks="onayını bekliyor", waits="ajanları bekliyor", agent="ajan", agents="ajan",
                running="çalışıyor", done="bitti", solo="ajan yok", finished="bitti", took="{} sürdü", alone="yok", steps="~{} adımda dolar",
-               empty="context doluyor: /compact", others="diğerleri:", runs_out="~{} biter", hop="{0} boşta (%{1}): nibble pass {0}", clash="çakışma:",
+               empty="context doluyor: /compact", others="diğerleri:", runs_out="~{} biter", hop="{0} boşta (%{1}): nibble pass {0}", clash="çakışma:", merge="birleştirirken çakışabilir:",
                week="7gün", five="5sa", cold="cache soğudu", more="+{} tane daha", units=("g", "sa", "dk", "sn")),
 }
 
@@ -477,13 +477,34 @@ def git_info(cwd):
     return {"branch": branch, "dirty": c.get("n", 0)}
 
 
+def in_repo(path):
+    """(git folder shared by all worktrees, path inside this one): equal for the same file in two worktrees."""
+    d = os.path.dirname(path)
+    while not os.path.exists(os.path.join(d, ".git")):
+        up = os.path.dirname(d)
+        if up == d:
+            return None
+        d = up
+    g = os.path.join(d, ".git")
+    try:
+        if os.path.isfile(g):
+            with open(g, encoding="utf-8") as f:
+                g = os.path.join(d, f.read().split(":", 1)[1].strip())
+            if os.path.exists(os.path.join(g, "commondir")):  # a submodule has none
+                with open(os.path.join(g, "commondir"), encoding="utf-8") as f:
+                    g = os.path.join(g, f.read().strip())
+        return os.path.normcase(os.path.realpath(g)), os.path.normcase(os.path.relpath(path, d))
+    except (OSError, ValueError, IndexError):
+        return None
+
+
 # ---------------------------------------------------------------- one view for all CLIs
 
 
 def new_view(cli):
     return dict(cli=cli, sid="", model="", effort="", state="ready", tool="", skill="", cwd="", inp=0, out=0,
                 hit=None, ctx=0, size=0, pct=0.0, cost=None, limits=[], agents=[], done=0, warm=None, mode="",
-                hist=[], start=0, act="", oops=False, since=0, took=0, cheer=False, who=cli, files={}, clash=[], now=0, guests=[])
+                hist=[], start=0, act="", oops=False, since=0, took=0, cheer=False, who=cli, files={}, clash=[], merge=[], now=0, guests=[])
 
 
 def view_claude(d, now):
@@ -1037,11 +1058,16 @@ def share(v, now):
             except OSError:
                 pass
     mine_too = {os.path.normcase(path): t for path, t in v["files"].items()}
-    for o in others:
-        for path, t in obj(o.get("files")).items():
-            if os.path.normcase(path) in mine_too:
-                v["clash"].append((max(num(t), mine_too[os.path.normcase(path)]), o["cli"], os.path.basename(path)))
+    theirs = [(o["cli"], path, num(t)) for o in others for path, t in obj(o.get("files")).items()]
+    copies = {in_repo(path): t for path, t in v["files"].items()} if theirs else {}
+    copies.pop(None, None)
+    for cli, path, t in theirs:
+        if os.path.normcase(path) in mine_too:
+            v["clash"].append((max(t, mine_too[os.path.normcase(path)]), cli, os.path.basename(path)))
+        elif copies and in_repo(path) in copies:
+            v["merge"].append((max(t, copies[in_repo(path)]), cli, os.path.basename(path)))
     v["clash"].sort(reverse=True)
+    v["merge"].sort(reverse=True)
     hop = None
     if first and first[0]["pct"] >= 80:
         free = [(num(q.get("pct")), c) for c, q in known.items()
@@ -1054,9 +1080,9 @@ def share(v, now):
 def after_edit(d, now):
     """Hook that runs after an edit in Claude Code or Codex: note the edit, and return a line for the agent
     if another session changed the same file in the last 15 minutes and is still open, or did so since
-    this session's own last edit of it. Once per change."""
+    this session's own last edit of it. The same file in another worktree counts too. Once per change."""
     a, cli = obj(d.get("tool_input")), "codex" if d.get("tool_name") == "apply_patch" else "claude"
-    names = PATCHED.findall(word(a.get("command"))) if cli == "codex" else [word(a.get("file_path") or a.get("notebook_path"))]
+    names = re.findall(r"(?m)^\*\*\* (?:Update|Add|Delete) File: (.+)$", word(a.get("command"))) if cli == "codex" else [word(a.get("file_path") or a.get("notebook_path"))]
     paths = {os.path.realpath(os.path.join(word(d.get("cwd")) or "/", n.strip())) for n in names if n.strip()}
     if not paths:
         return ""
@@ -1066,6 +1092,8 @@ def after_edit(d, now):
     if not pid or not alive(pid):
         pid = owner_pid(cli)
     handed, theirs = obj(load(os.path.join(CACHE, "handed.json"))), {}
+    same, copies = {os.path.normcase(p): p for p in paths}, {in_repo(p): p for p in paths}
+    copies.pop(None, None)
     files = {f: t for f, t in obj(me.get("files")).items() if now - num(t) < 900}
     for place in (folder, os.path.join(CACHE, "live")):
         for name in os.listdir(place) if os.path.isdir(place) else []:
@@ -1078,21 +1106,26 @@ def after_edit(d, now):
             else:
                 here = present(o, now)
             for path, t in obj(o.get("files")).items():
-                if now - num(t) < 900 and num(t) > num(handed.get(name[len(who) + 1:-5])) and (here or path in files and num(t) > files[path]):
-                    key = os.path.normcase(path)
-                    theirs[key] = max(theirs.get(key, (0, "", False)), (num(t), who, here))
-    told, found = obj(me.get("told")), []
-    for path in sorted(paths):
-        t, who, here = theirs.get(os.path.normcase(path), (0, "", False))
-        if t > num(told.get(path)):
-            told[path] = now
-            found.append("%s %s session%s edited %s %s ago" % ("another" if who == cli else "an" if who == "agy" else "a", who, " that is still open" if here else "", clean(path, 300), span(now - t)))
+                if now - num(t) >= 900 or num(t) <= num(handed.get(name[len(who) + 1:-5])):
+                    continue
+                own = same.get(os.path.normcase(path))
+                apart = not own
+                own = own or copies and copies.get(in_repo(path))
+                if own and (here or own in files and num(t) > files[own]):
+                    theirs[own, apart] = max(theirs.get((own, apart), (0,)), (num(t), who, here, path))
+    told, found = obj(me.get("told")), {False: [], True: []}
+    for (own, apart), (t, who, here, path) in sorted(theirs.items()):
+        if t > num(told.get(own)):
+            found[apart].append((own, "%s %s session%s edited %s %s ago" % (
+                "another" if who == cli else "an" if who == "agy" else "a", who, " that is still open" if here else "", clean(path, 300), span(now - t))))
+    told.update((own, now) for group in found.values() for own, _ in group)
     files.update((f, now) for f in paths)
     keep(os.path.join(folder, mine), dict(cli=cli, pid=pid, files=files, told=told))
-    if not found:
-        return ""
-    return ("nibble: you are not the only agent on this file. %s. What you read earlier may be out of date: "
-            "re-read the file before you change it again, and keep the other agent's work." % "; ".join(found))
+    notes = {False: "you are not the only agent on this file. %s. What you read earlier may be out of date: "
+                    "re-read the file before you change it again, and keep the other agent's work.",
+             True: "the same file is being changed in another worktree. %s. Nothing of yours is overwritten, but the two versions "
+                   "may conflict when they are merged: keep your change to this file small, and tell the user."}
+    return " ".join("nibble: " + notes[apart] % "; ".join(text for _, text in group) for apart, group in found.items() if group)
 
 
 # ---------------------------------------------------------------- drawing
@@ -1494,13 +1527,14 @@ def draw(v, others, hop, cols, now, git=None, lang=None, rows=0):
 
     # line 3: the crew. line 4: the other CLIs
     side = []
-    if v["clash"]:
-        s, seen = [S("⚠ " + T["clash"], BAD, True)], set()
-        for _, cli, name in v["clash"]:
-            if (cli, name) not in seen and len(seen) < 3:
-                seen.add((cli, name))
-                s += [S(" " + clean(name, 24), FG, True), S(" ← " + cli, ACCENT[cli])]
-        side.append((0, s))
+    for kind, color in (("clash", BAD), ("merge", GOLD)):
+        if v[kind]:
+            s, seen = [S("⚠ " + T[kind], color, True)], set()
+            for _, cli, name in v[kind]:
+                if (cli, name) not in seen and len(seen) < 3:
+                    seen.add((cli, name))
+                    s += [S(" " + clean(name, 24), FG, True), S(" ← " + cli, ACCENT[cli])]
+            side.append((0 if kind == "clash" else 1, s))
     if hop:
         side.append((1, [S("→ ", GOLD), S(T["hop"].format(*hop), GOLD, True)]))
     if others:

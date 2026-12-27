@@ -43,6 +43,12 @@ Two sessions that edit the same file within 15 minutes both get a warning:
 
 It sees edits made with the CLIs' own editing tools. A file changed by a shell command such as `sed` goes unnoticed.
 
+Agents in separate worktrees of one repo cannot overwrite each other, but their branches can still conflict later. If both change the same file, the bar says so early:
+
+```
+⚠ will meet in a merge: ball.ts ← codex
+```
+
 The bar warns you. To tell the agents too:
 
 ```bash
