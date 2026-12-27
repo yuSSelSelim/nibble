@@ -597,7 +597,7 @@ class Warn(unittest.TestCase):
         self.assertEqual(self.claude(), "")
         self.pid = os.getppid()
         self.assertEqual(self.codex(file="other.ts"), "")
-        self.assertIn("a claude session that is still open edited %s 2m ago" % os.path.join(CWD, "ball.ts"), self.codex(later=120))
+        self.assertIn("a claude session that is still open edited %s 2m ago" % os.path.realpath(os.path.join(CWD, "ball.ts")), self.codex(later=120))
         self.assertEqual(self.codex(later=130), "")
         self.pid = os.getpid()
         self.assertIn("a codex session", self.claude(later=140))
